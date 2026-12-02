@@ -89,6 +89,24 @@ func (s *State) SetCollapsed(id string, collapsed bool) {
 	s.refreshPreservingSelection()
 }
 
+// SetCollapsedMany sets the collapsed state of every given ID, then
+// rebuilds the visible rows once. Calling SetCollapsed in a loop instead
+// re-flattens the whole tree per call, which is quadratic for a host
+// applying default fold state to thousands of nodes at once.
+func (s *State) SetCollapsedMany(ids []string, collapsed bool) {
+	if len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		if collapsed {
+			s.collapsed[id] = true
+		} else {
+			delete(s.collapsed, id)
+		}
+	}
+	s.refreshPreservingSelection()
+}
+
 // ToggleCollapse flips the collapsed state of the node with the given ID.
 func (s *State) ToggleCollapse(id string) {
 	s.SetCollapsed(id, !s.collapsed[id])

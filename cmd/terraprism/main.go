@@ -590,43 +590,20 @@ func runPassthroughMode(args []string) {
 	}
 }
 
-// runStateMode runs terraform state list, parses addresses, and shows the state TUI
+// runStateMode opens the interactive state explorer. It reads the whole
+// state with a single `show -json` from inside the TUI (so the screen
+// appears immediately), instead of running `state list` up front and
+// `state show` per resource afterwards. Arguments after the subcommand
+// are passed through: flags (e.g. -state=<path>) to the state commands,
+// addresses as filters, the way `state list <address>` narrows output.
 func runStateMode(args []string) {
-	tfCmd := detectTFCommand()
-
-	// Extract terraform options from args[2:] (after "state" and subcommand)
-	tfStateArgs := []string{}
+	var extra []string
 	if len(args) > 2 {
-		tfStateArgs = args[2:]
+		extra = args[2:]
 	}
-
-	// Run terraform state list
-	listArgs := append([]string{"state", "list"}, tfStateArgs...)
-	output, err := exec.Command(tfCmd, listArgs...).CombinedOutput()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s state list failed:\n%s\n", tfCmd, string(output))
-		os.Exit(1)
-	}
-
-	// Parse addresses: one per line, trim, filter empty
-	lines := strings.Split(string(output), "\n")
-	var addresses []string
-	for _, line := range lines {
-		addr := strings.TrimSpace(line)
-		if addr != "" {
-			addresses = append(addresses, addr)
-		}
-	}
-
-	if len(addresses) == 0 {
-		fmt.Println("No resources in state.")
-		os.Exit(0)
-	}
-
-	fmt.Printf("Terra-Prism: %d resources in state\n", len(addresses))
 
 	p := tea.NewProgram(
-		tui.NewStateModel(addresses, tfCmd, tfStateArgs, version),
+		tui.NewStateModel(runner.TFCommand(detectTFCommand()), extra, version),
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)

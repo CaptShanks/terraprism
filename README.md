@@ -39,7 +39,7 @@
 - **History tracking** - All plans saved with full path, searchable picker
 - **Color-coded CLI** - Commands and status colored in history list
 - **Environment variables** - Set `TERRAPRISM_TOFU` and `TERRAPRISM_THEME` to avoid passing flags every time
-- **State viewer** - Interactive TUI for `state list`, `state show`, and `state rm` with search, sort, multi-select, taint, and untaint
+- **State explorer** - Interactive TUI for `state list`, `state show`, and `state rm`: browse every resource's values as a foldable tree, search by address or cloud ID, multi-select, `state rm`, taint, and untaint
 - **Passthrough commands** - Run init, validate, fmt, and other terraform/tofu commands through terraprism
 
 ## Installation
@@ -96,15 +96,17 @@ TERRAPRISM_TOFU=1 terraprism plan
 
 ### State Mode
 
-Interactive TUI for Terraform state with search, sort, show details, remove, taint, and untaint:
+Interactive explorer for Terraform state: every resource's current values in the same foldable tree as the plan view, with search, sort, remove, taint, and untaint:
 
 ```bash
-terraprism state list
-terraprism state show
-terraprism state rm
+terraprism state list                      # whole state
+terraprism state show module.vpc           # only resources under module.vpc
+terraprism state list -state=prod.tfstate  # a local state file
 ```
 
-All three subcommands open the same unified TUI. Use **Space** to select items, **Ctrl+Space** to select a range, then **Enter** (show), **t** (taint), **u** (untaint), or **d**/**x** (remove). **Esc** clears selection or dismisses confirmation. Other state subcommands (`state mv`, `state pull`, etc.) pass through to terraform/tofu.
+All three subcommands open the same explorer. The whole state is read with a single `terraform show -json`, so it opens immediately and stays fast on large states. Address arguments narrow what's shown the way `terraform state list <address>` does, and a single matching resource opens expanded.
+
+Use **Space** to mark resources (**Ctrl+Space** marks a range), then **D** (`state rm`), **T** (taint), or **U** (untaint). Each asks for confirmation, then the explorer reloads the state. **/** searches addresses and identifying values (`id`, `arn`, `name`, ...), so a cloud ID pasted from a console finds its resource. Secrets are redacted until you press **x**. Every command run, with its output, is logged in the output pane (**o**). Other state subcommands (`state mv`, `state pull`, etc.) pass through to terraform/tofu.
 
 ### Pipe Mode
 
@@ -220,21 +222,23 @@ disabled for the duration of either so a running `terraform`/`tofu`
 process is never orphaned.
 
 ### State Mode (state list/show/rm)
+Navigation, folding, and search work exactly as in the plan view (`j`/`k`, `l`/`h`, `Enter`, `e`/`c`, `E`/`C`, `d`/`u`, `gg`/`G`, `/`, `n`/`N`). In addition:
+
 | Key | Action |
 |-----|--------|
-| `j`/`k`, `↑`/`↓` | Navigate (highlight item) |
-| `Space` | Toggle selection of highlighted item |
-| `Ctrl+Space` | Select range from anchor to current |
-| `Enter` | Show details (opens immediately, no confirmation) |
-| `t` | Taint selected (confirmation required) |
-| `u` | Untaint selected (confirmation required) |
-| `d` or `x` | Remove from state (confirmation required) |
-| `/` | Search |
-| `f` or `s` | Sort (by address, type, module depth) |
-| `Esc` | Clear selection or dismiss confirmation |
-| `q` | Quit |
-
-In the detail view: `/` search within content, `e`/`c` expand/collapse all blocks, `j`/`k` scroll, `y` copy full content, `Y` copy line at top (OSC 52).
+| `Space` | Mark/unmark the resource under the cursor (works from any of its attribute rows) |
+| `Ctrl+Space` | Mark a range, from the last-marked resource to the cursor |
+| `D` | `state rm` the marked resources, or the one under the cursor (confirmation required; infrastructure is not destroyed) |
+| `T` | Taint (confirmation required; skips data sources and already-tainted resources) |
+| `U` | Untaint (confirmation required; only tainted resources) |
+| `y` | Copy the target addresses (OSC 52) |
+| `Y` | Copy the resource under the cursor as JSON (secrets redacted unless revealed with `x`) |
+| `r` | Reload the state |
+| `x` | Reveal/hide sensitive values |
+| `s` | Sort (state order, address, type, module) |
+| `o` | Show/hide the log of state commands run and their output |
+| `Esc` | Clear marks or the search |
+| `q` | Quit (disabled while a state command is running) |
 
 ### Other
 | Key | Action |

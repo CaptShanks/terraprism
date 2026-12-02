@@ -79,6 +79,28 @@ type Model struct {
 	// Update nudge
 	currentVersion  string // for update check
 	updateAvailable string // non-empty when newer version available
+
+	// State-explorer mode (see NewStateModel): the same tree, showing
+	// current state values instead of a diff. stateMode is fixed at
+	// construction, before the TreeView takes its renderer snapshot.
+	stateMode bool
+	// stateShared holds state-explorer data RenderRow/EmptyMessage need
+	// to see live (marks, loading). It's a pointer precisely because
+	// TreeView renders through the Model snapshot it was built with, so
+	// a plain field updated later would never reach it.
+	stateShared *stateShared
+	// stateStatus is the pre-rendered status line shown under the
+	// summary in state mode (loading spinner, confirmation, result).
+	stateStatus string
+}
+
+// stateShared is state-explorer data shared by pointer between the live
+// Model and the snapshot its TreeView renders through.
+type stateShared struct {
+	marks      map[string]bool // addresses marked with space for a bulk action
+	loaded     bool            // a `show -json` has completed at least once
+	loadFailed bool            // the most recent `show -json` failed
+	version    string          // terraform/tofu version that wrote the state
 }
 
 // UpdateAvailableMsg is sent when an update check finds a newer version.
@@ -94,7 +116,12 @@ const (
 	SortByAction  SortOrder = "action"
 	SortByAddress SortOrder = "address"
 	SortByType    SortOrder = "type"
+	SortByModule  SortOrder = "module"
 )
+
+// stateSortOptions is the sort picker's option list in state mode,
+// where every resource shares the same (no-op) action.
+var stateSortOptions = []SortOrder{SortDefault, SortByAddress, SortByType, SortByModule}
 
 // sortOptions is the ordered list of sort choices for the picker
 var sortOptions = []SortOrder{SortDefault, SortByAction, SortByAddress, SortByType}
@@ -172,6 +199,11 @@ func (m *Model) sortedResources() []int {
 				return ri.Type < rj.Type
 			}
 			return ri.Address < rj.Address
+		case SortByModule:
+			if ri.ModuleAddress != rj.ModuleAddress {
+				return ri.ModuleAddress < rj.ModuleAddress
+			}
+			return ri.Address < rj.Address
 		}
 		return false
 	})
@@ -223,6 +255,40 @@ func newModel(plan *tfplan.Plan, version string, planOutput string) Model {
 		m.outputPane.SetTitle("Plan Output")
 	}
 	return m
+}
+
+// newStateViewModel builds the tree Model the state explorer renders
+// through: no plan, state-mode rendering, and the state-specific sort
+// options. Everything state mode changes about rendering is set here,
+// before NewTreeView takes its renderer snapshot.
+func newStateViewModel(version string, shared *stateShared) Model {
+	sortPicker := foldtree.NewPicker(stateSortOptions, stateSortOrderLabel)
+	sortPicker.Hint = stateSortOrderHint
+	sortPicker.SetCurrent(SortDefault)
+
+	m := Model{
+		plan:            &tfplan.Plan{},
+		defaultsApplied: make(map[string]bool),
+		diffContext:     defaultDiffContext,
+		filterPicker:    newFilterPicker(),
+		sortPicker:      *sortPicker,
+		currentVersion:  version,
+		spinner:         spinner.New(spinner.WithSpinner(spinner.Dot)),
+		stateMode:       true,
+		stateShared:     shared,
+	}
+	m.treeView = *foldtree.NewTreeView(m)
+	m.outputPane = *foldtree.NewLogPane()
+	m.outputPane.SetTitle("State Command Output")
+	return m
+}
+
+// setStateResources replaces the displayed resources (state mode only)
+// and rebuilds the tree, keeping fold state and selection by ID.
+func (m *Model) setStateResources(resources []tfplan.Resource) {
+	m.plan = &tfplan.Plan{Resources: resources}
+	m.rebuildTree()
+	m.reflow()
 }
 
 // NewModel creates a new TUI model (view-only mode)
@@ -359,8 +425,11 @@ func checkUpdateCmd(version string) tea.Cmd {
 // chromeHeight returns the header/footer line budget outside the tree
 // view's own content area, given the current update-nudge state.
 func (m Model) chromeHeight() (header, footer int) {
-	header = 4 // Title + summary + blank line
-	footer = 3 // Help text
+	// appStyle's top padding + title + its bottom margin + summary + its
+	// bottom margin (state mode: the always-reserved status line instead,
+	// so the layout never jumps) + the blank line before the tree.
+	header = 6
+	footer = 3 // blank line (help's top margin) + help text + appStyle's bottom padding
 	if m.updateAvailable != "" {
 		footer = 4 // +1 for update nudge line
 	}
@@ -629,7 +698,9 @@ func handleKeyToggleOutput(m Model) (Model, tea.Cmd, bool) {
 }
 
 func handleKeyFilter(m Model) (Model, tea.Cmd, bool) {
-	if m.planning {
+	// The status filter is meaningless in state mode: every resource is
+	// unchanged. Narrowing is done with '/' search instead.
+	if m.planning || m.stateMode {
 		return m, nil, true
 	}
 	m.filtering = true
@@ -923,12 +994,16 @@ func (m *Model) rebuildTree() {
 		roots[i] = m.buildResourceNode(m.plan.Resources[idx])
 	}
 
+	// Default fold state goes in before SetTree (collapse state is keyed
+	// by ID, so it applies to the new tree): SetTree renders immediately,
+	// and rendering a large tree fully expanded just to collapse most of
+	// it a moment later is the slowest part of a rebuild.
+	m.applyDefaultCollapse(m.treeView.State(), roots)
 	m.treeView.SetTree(roots)
 	// Trailing chrome appended after the rows in render(): a blank line,
 	// the "End of Plan" marker, and a full viewport's worth of padding
 	// so the last resource's content can scroll fully into view.
 	m.treeView.SetExtraPadding(2 + m.treeView.Height())
-	m.applyDefaultCollapse(m.treeView.State(), roots)
 }
 
 // applyDefaultCollapse collapses resources and large blocks the first
@@ -938,6 +1013,9 @@ func (m *Model) rebuildTree() {
 // Rows()) so a node hidden behind an already-collapsed ancestor still
 // gets its default applied.
 func (m *Model) applyDefaultCollapse(nav *foldtree.State, roots []foldtree.Node) {
+	// Collected and applied in one batch: SetCollapsed per node would
+	// re-flatten the whole (initially fully expanded) tree every call.
+	var toCollapse []string
 	var walk func(n foldtree.Node)
 	walk = func(n foldtree.Node) {
 		if !m.defaultsApplied[n.ID] {
@@ -945,10 +1023,10 @@ func (m *Model) applyDefaultCollapse(nav *foldtree.State, roots []foldtree.Node)
 			if info, ok := n.Payload.(rowInfo); ok {
 				switch info.kind {
 				case rowResource:
-					nav.SetCollapsed(n.ID, true)
+					toCollapse = append(toCollapse, n.ID)
 				case rowContainerHeader, rowMultilineHeader:
 					if countRenderedLines(info.attr) >= defaultCollapsedFoldLines {
-						nav.SetCollapsed(n.ID, true)
+						toCollapse = append(toCollapse, n.ID)
 					}
 				}
 			}
@@ -960,6 +1038,7 @@ func (m *Model) applyDefaultCollapse(nav *foldtree.State, roots []foldtree.Node)
 	for _, r := range roots {
 		walk(r)
 	}
+	nav.SetCollapsedMany(toCollapse, true)
 }
 
 // RenderRow implements foldtree.RowRenderer. It never reads mutable Model
@@ -972,6 +1051,9 @@ func (m Model) RenderRow(row foldtree.Row, selected bool, width int, searchQuery
 	info, _ := row.Payload.(rowInfo)
 	switch info.kind {
 	case rowResource:
+		if m.stateMode {
+			return m.renderStateResourceLine(info.resource, !row.Collapsed, selected, width, searchQuery)
+		}
 		if selected {
 			return m.renderSelectedResourceLine(info.resource, !row.Collapsed, width)
 		}
@@ -1006,9 +1088,16 @@ func (m Model) RenderRow(row foldtree.Row, selected bool, width int, searchQuery
 // EmptyMessage implements foldtree.RowRenderer.
 func (m Model) EmptyMessage(searchQuery string) string {
 	var msg string
-	if searchQuery != "" {
+	switch {
+	case searchQuery != "":
 		msg = fmt.Sprintf("No resources match search '%s'. Press Esc to clear.", searchQuery)
-	} else {
+	case m.stateMode && m.stateShared != nil && m.stateShared.loadFailed && !m.stateShared.loaded:
+		msg = "Couldn't read state. Press 'o' for details, 'r' to retry."
+	case m.stateMode && (m.stateShared == nil || !m.stateShared.loaded):
+		msg = "Reading state..."
+	case m.stateMode:
+		msg = "No resources in state."
+	default:
 		msg = "No resources match the current filters. Press 'f' to change filters."
 	}
 	return mutedColor.Render(msg) + "\n"
@@ -1293,9 +1382,15 @@ func (m Model) renderMultilineStringBody(attr tfplan.Attribute, indent string, m
 			b.WriteString("\n")
 		}
 	case tfplan.ActionNoOp:
+		// In state mode this text is the content being read, not
+		// unchanged context around a diff, so it isn't muted.
+		style := fastMuted
+		if m.stateMode {
+			style = fastStateString
+		}
 		for _, l := range strings.Split(newStr, "\n") {
 			b.WriteString(contentIndent)
-			b.WriteString(fastMuted.Render("  " + l))
+			b.WriteString(style.Render("  " + l))
 			b.WriteString("\n")
 		}
 	default: // update
@@ -1334,14 +1429,25 @@ func (m Model) tryRenderUserdataAttr(attr tfplan.Attribute, indent string, maxWi
 	}
 
 	decodedIndent := indent + "  "
+	kv := renderKeyValue(attr, true)
+	if m.stateMode {
+		kv = renderStateKeyValue(attr, true)
+	}
 	var b strings.Builder
-	b.WriteString(indent + actionPrefixSymbol(attr.Action) + " " + renderKeyValue(attr, true))
+	b.WriteString(indent + actionPrefixSymbol(attr.Action) + " " + kv)
 	b.WriteString("\n")
 	b.WriteString(decodedIndent)
 	b.WriteString(fastMuted.Render("┄┄┄ decoded " + attr.Name + " ┄┄┄"))
 	b.WriteString("\n")
 
 	switch {
+	case m.stateMode && newOk:
+		// State values aren't a diff: show the decoded script itself.
+		for _, l := range strings.Split(newDecoded, "\n") {
+			b.WriteString(decodedIndent)
+			b.WriteString(fastStateString.Render("  " + l))
+			b.WriteString("\n")
+		}
 	case oldOk && newOk:
 		diff := ComputeDiff(strings.Split(oldDecoded, "\n"), strings.Split(newDecoded, "\n"))
 		contextDiff := ContextDiff(diff, m.diffContextSize())
@@ -1378,17 +1484,24 @@ func (m Model) tryRenderUserdataAttr(attr tfplan.Attribute, indent string, maxWi
 func (m Model) renderLeafRow(indent string, attr tfplan.Attribute, keyed bool, maxWidth int) string {
 	prefix := actionPrefixSymbol(attr.Action)
 	rowPrefix := indent + prefix + " "
-	full := rowPrefix + renderKeyValue(attr, keyed)
+	kv := renderKeyValue(attr, keyed)
+	if m.stateMode {
+		kv = renderStateKeyValue(attr, keyed)
+	}
+	full := rowPrefix + kv
 
 	if maxWidth <= 0 || attr.Action == tfplan.ActionUpdate || attr.Sensitive || attr.Computed || !keyed {
 		return full
 	}
 
 	plainValue := renderScalarText(attr.New)
-	styled := attrNewValueStyle
-	if attr.Action == tfplan.ActionDelete {
+	styled := func(s string) string { return attrNewValueStyle.Render(s) }
+	switch {
+	case m.stateMode:
+		styled = stateValueStyle(attr.New).Render
+	case attr.Action == tfplan.ActionDelete:
 		plainValue = renderScalarText(attr.Old)
-		styled = attrOldValueStyle
+		styled = func(s string) string { return attrOldValueStyle.Render(s) }
 	}
 
 	available := maxWidth - utf8.RuneCountInString(rowPrefix) - utf8.RuneCountInString(attr.Name) - 3
@@ -1413,7 +1526,7 @@ func (m Model) renderLeafRow(indent string, attr tfplan.Attribute, keyed bool, m
 			b.WriteString(fastAttrName.Render(attr.Name))
 			b.WriteString(" = ")
 		}
-		b.WriteString(styled.Render(sub))
+		b.WriteString(styled(sub))
 	}
 	return b.String()
 }
@@ -1639,6 +1752,9 @@ func (m Model) viewSortPicker() string {
 
 // viewHeader renders the header and summary.
 func (m Model) viewHeader() string {
+	if m.stateMode {
+		return m.viewStateHeader()
+	}
 	var b strings.Builder
 	b.WriteString(headerStyle.Render("🔺 Terra-Prism - Terraform Plan Viewer"))
 	b.WriteString("\n")
@@ -1697,6 +1813,9 @@ func (m Model) bannerWidth() int {
 // still running -- mutually exclusive with each other and with the
 // pre-confirmation prompt.
 func (m Model) viewConfirmationPrompt() string {
+	if m.stateMode {
+		return "" // state mode shows its status in the header instead
+	}
 	if m.planning {
 		style := lipgloss.NewStyle().
 			Background(updateColor).
@@ -1793,6 +1912,10 @@ func (m Model) viewHelpFooter() string {
 	sensitiveHint := "x: reveal secrets"
 	if m.revealSensitive {
 		sensitiveHint = "x: hide secrets"
+	}
+
+	if m.stateMode {
+		return m.viewStateHelpFooter(maxWidth, sensitiveHint)
 	}
 
 	if m.applyMode {

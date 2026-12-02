@@ -211,6 +211,12 @@ var (
 	fastSensitive    fastStyle
 	fastCreate       fastStyle
 	fastDestroy      fastStyle
+
+	// State-explorer value styles: state values are the content being
+	// read rather than diff context, so they're colored by type instead
+	// of muted (strings plain, numbers/bools cyan, null muted).
+	fastStateString fastStyle
+	fastStateScalar fastStyle
 )
 
 func initStyles() {
@@ -290,6 +296,8 @@ func initStyles() {
 	fastSensitive = newFastStyle(lipgloss.NewStyle().Foreground(replaceColor).Italic(true))
 	fastCreate = newFastStyle(lipgloss.NewStyle().Foreground(createColor))
 	fastDestroy = newFastStyle(lipgloss.NewStyle().Foreground(destroyColor))
+	fastStateString = newFastStyle(lipgloss.NewStyle().Foreground(textColor))
+	fastStateScalar = newFastStyle(lipgloss.NewStyle().Foreground(readColor))
 
 	// Help style
 	helpStyle = lipgloss.NewStyle().

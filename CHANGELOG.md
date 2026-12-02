@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- State explorer (`terraprism state list|show|rm`) rebuilt on the plan
+  view's foldable tree. The whole state now comes from one
+  `terraform show -json` call, read inside the TUI so the screen opens
+  immediately. It replaces a blocking `state list` up front plus one
+  `state show` subprocess per resource opened, and `state rm`/`taint`/
+  `untaint` and the reload after them no longer freeze the UI.
+- State explorer keys: `D`/`T`/`U` (were `d`/`x`, `t`, `u`) for
+  rm/taint/untaint, since `d`/`u` now page like the plan view. `Enter`
+  expands a resource in place instead of opening a separate detail view.
+
+### Added
+
+- State explorer: resource values shown as a foldable tree (JSON policies
+  pretty-printed, multi-line strings and user_data readable), secrets
+  redacted until `x`, tainted/deposed badges and each resource's id on
+  its row, a header summary (resources, data sources, modules, tainted,
+  marked), search by identifying values (`id`, `arn`, `name`, ...), sort
+  by module, `Y` to copy a resource as JSON, `r` to reload, address
+  arguments as filters (`terraprism state show module.vpc`), and an
+  output pane logging every state command and its output.
+
+### Fixed
+
+- Plan and state views rendered 2 lines taller than the terminal, which
+  pushed the title off the top of the screen.
+- The plan view's first frame could show every resource expanded until
+  the first keypress; default fold state is now applied before the tree
+  is drawn, which also makes building the tree for a large plan or state
+  linear instead of quadratic (2,000-resource state: 1.2s to 47ms).
+- `taint`/`untaint` from the state view now pass the user's `-state=`
+  flag, like `state rm` already did.
+
 ## [0.14.0] - 2026-12-02
 
 ### Added

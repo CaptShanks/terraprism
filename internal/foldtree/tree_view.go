@@ -100,6 +100,12 @@ func NewTreeView(renderer RowRenderer) *TreeView {
 // that rebuilds the tree and calls SetTree again).
 func (t *TreeView) State() *State { return &t.nav }
 
+// Refresh re-renders the content after a host changed something outside
+// TreeView's own Update: a collapse made directly through State(), or
+// data the RowRenderer reads that changed without a SetTree (e.g. a
+// row's marked/selected-for-action flag).
+func (t *TreeView) Refresh() { t.sync() }
+
 // SetTree replaces the full displayed tree. If a search query is active,
 // only its Depth == 0 nodes matching that query are actually shown (see
 // Searchable) — the search narrows every subsequent SetTree call the same
