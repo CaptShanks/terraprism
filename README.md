@@ -211,6 +211,7 @@ Once apply finishes, a banner shows the result and auto-quits after 10 seconds (
 | Key | Action |
 |-----|--------|
 | `o` | Toggle the live terraform/tofu output pane |
+| `Tab` | While the output pane is open (e.g. during `apply`), switch the keys between the output and the plan, so you can browse, fold and search the plan to re-check what's changing. Read-only: quitting stays disabled until the command finishes |
 | `j`/`k`, `gg`/`G` | Navigate the pane |
 | `/`, `n`/`N` | Search within the pane, highlighting matches; cycle matches |
 | `w` | Toggle word wrap (off by default) |

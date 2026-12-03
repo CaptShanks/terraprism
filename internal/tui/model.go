@@ -24,6 +24,10 @@ type Model struct {
 	plan            *tfplan.Plan
 	treeView        foldtree.TreeView // owns nav, viewport, and search
 	outputPane      foldtree.LogPane  // hideable pane showing captured/streamed terraform output; outputPane.Visible() is the single source of truth for whether it's shown
+	// treeFocused: while the output pane is visible, keys go to the
+	// plan tree instead of the pane (Tab toggles), so the plan can be
+	// browsed and searched -- read-only -- while plan/apply output streams.
+	treeFocused bool
 	planOutput      string            // captured `plan` output, shown in the output pane via 'o'
 	defaultsApplied map[string]bool   // node IDs that have already had a default collapse state applied
 	diffContext     int
@@ -470,6 +474,11 @@ func (m *Model) reflow() {
 	treeHeight := contentHeight
 	if m.outputPane.Visible() {
 		treeHeight = m.treeContentHeight()
+		if m.treeFocused {
+			// Browsing the plan: it gets most of the screen, the output
+			// keeps a strip so progress stays visible.
+			treeHeight = max(treeHeight, contentHeight*2/3)
+		}
 	}
 	if treeHeight > contentHeight {
 		treeHeight = contentHeight
@@ -585,7 +594,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleNormalKey(msg)
 
 	case tea.MouseMsg:
-		if m.outputPane.Visible() {
+		if m.outputPane.Visible() && !m.treeFocused {
 			newPane, cmd := m.outputPane.Update(msg)
 			m.outputPane = newPane.(foldtree.LogPane)
 			return m, cmd
@@ -602,6 +611,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.outputPane.Reset()
 		m.outputPane.SetTitle("Apply Output")
 		m.outputPane.SetVisible(true)
+		m.treeFocused = false
 		m.reflow()
 		return m, waitForApplyEvent(msg.lines, msg.done)
 
@@ -704,6 +714,7 @@ var tuiKeyHandlers = map[string]normalKeyHandler{
 	"f":      handleKeyFilter,
 	"s":      handleKeySort,
 	"o":      handleKeyToggleOutput,
+	"tab":    handleKeyFocus,
 	"esc":    handleKeyEsc,
 	"+":      handleKeyIncreaseDiffContext,
 	"=":      handleKeyIncreaseDiffContext,
@@ -733,7 +744,23 @@ func handleKeyToggleOutput(m Model) (Model, tea.Cmd, bool) {
 		return m, nil, true
 	}
 	m.outputPane.Toggle()
+	m.treeFocused = false
 	m.reflow()
+	return m, nil, true
+}
+
+// handleKeyFocus switches keys between the plan tree and the output
+// pane while both are on screen. Only navigation, folding, search and
+// view toggles reach the tree this way -- quitting and applying stay
+// governed by their own handlers, so a running apply can't be
+// interrupted from here.
+func handleKeyFocus(m Model) (Model, tea.Cmd, bool) {
+	if !m.outputPane.Visible() {
+		return m, nil, false
+	}
+	m.treeFocused = !m.treeFocused
+	m.reflow()
+	m.treeView.Refresh() // draw (or stop drawing) the cursor row as focused
 	return m, nil, true
 }
 
@@ -968,7 +995,7 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	if handler, ok := tuiKeyHandlers[key]; ok {
 		result, cmd, _ = handler(m)
-	} else if m.outputPane.Visible() {
+	} else if m.outputPane.Visible() && !m.treeFocused {
 		newPane, c := m.outputPane.Update(msg)
 		result = m
 		result.outputPane = newPane.(foldtree.LogPane)
@@ -2033,7 +2060,10 @@ func (m Model) viewHelpFooter() string {
 		if m.outputPane.WordWrap() {
 			wrapState = "on"
 		}
-		navHint := fmt.Sprintf("j/k/gg/G: nav • h/l: scroll sideways • /: search • n/N: cycle • w: wrap (%s)", wrapState)
+		navHint := fmt.Sprintf("j/k/gg/G: nav • h/l: scroll sideways • /: search • n/N: cycle • w: wrap (%s) • tab: browse plan", wrapState)
+		if m.treeFocused {
+			navHint = "browsing plan • j/k: nav • l/h: fold • /: search • n/N: next/prev • f: filter • tab: back to output"
+		}
 		switch {
 		case m.planning:
 			return "Running plan... quit disabled • " + navHint + " • o: hide"

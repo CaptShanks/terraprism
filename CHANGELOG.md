@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Plan view: `Tab` switches the keys between the output pane and the plan
+  while both are on screen, so the plan can be browsed, folded and
+  searched while `plan`/`apply` output streams. The plan gets most of the
+  screen while it has focus; quitting stays disabled until the command
+  finishes.
 - State explorer: resource values shown as a foldable tree (JSON policies
   pretty-printed, multi-line strings and user_data readable), secrets
   redacted until `x`, tainted/deposed badges and each resource's id on

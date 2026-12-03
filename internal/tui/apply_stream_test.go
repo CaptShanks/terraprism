@@ -418,3 +418,63 @@ func TestApplyCompletionBannerCountdownAndEscCancel(t *testing.T) {
 		t.Fatalf("expected a stale tick after cancellation not to re-arm")
 	}
 }
+
+// While apply output streams, Tab moves the keys to the plan tree so the
+// plan can be browsed and searched (read-only), and Tab hands them back
+// to the output pane. Quitting stays blocked throughout.
+func TestTabBrowsesAndSearchesPlanWhileApplying(t *testing.T) {
+	fake := writeFakeApplyScript(t)
+	t.Setenv("FAKE_APPLY_LINES", "creating...|apply complete!")
+	m := NewModelWithApply(simplePlan(), "/dev/null", fake, "", "")
+	model, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	mm := model.(Model)
+	mm.applyMode, mm.confirmApply = true, true
+	mm, cmd, _ := handleKeyConfirmApply(mm)
+	mm, _, _ = stepCmd(mm, cmd) // stream started: output pane shown
+	if !mm.applying || !mm.outputPane.Visible() {
+		t.Fatalf("setup: applying=%v pane visible=%v", mm.applying, mm.outputPane.Visible())
+	}
+
+	press := func(keys ...string) {
+		for _, k := range keys {
+			msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+			switch k {
+			case "tab":
+				msg = tea.KeyMsg{Type: tea.KeyTab}
+			case "enter":
+				msg = tea.KeyMsg{Type: tea.KeyEnter}
+			}
+			nm, _ := mm.Update(msg)
+			mm = nm.(Model)
+		}
+	}
+
+	press("tab")
+	if !mm.treeFocused {
+		t.Fatal("tab should move the keys to the plan tree")
+	}
+	if footer := mm.viewHelpFooter(); !strings.Contains(footer, "browsing plan") || !strings.Contains(footer, "quit disabled") {
+		t.Errorf("footer should say the plan has focus and quit is disabled: %q", footer)
+	}
+	press("/", "n", "u", "l", "l", "enter")
+	if got := mm.treeView.SearchQuery(); got != "null" {
+		t.Errorf("plan search query = %q, want %q (keys went to the output pane?)", got, "null")
+	}
+	if mm.outputPane.SearchActive() {
+		t.Error("the output pane should not have received the search")
+	}
+	if got := strings.Count(mm.View(), "\n") + 1; got != 30 {
+		t.Errorf("view is %d lines while browsing during apply, want 30", got)
+	}
+
+	nm, quitCmd := mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	mm = nm.(Model)
+	if quitCmd != nil || !mm.applying {
+		t.Fatal("q must stay blocked while applying, even with the plan focused")
+	}
+
+	press("tab")
+	if mm.treeFocused {
+		t.Error("second tab should hand the keys back to the output pane")
+	}
+}
