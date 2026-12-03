@@ -846,3 +846,94 @@ func TestViewsFitTerminalWithSearchFilterAndSortActive(t *testing.T) {
 		t.Errorf("plan view with search is %d lines, want %d", got, height)
 	}
 }
+
+func typeInto(t *testing.T, m StateModel, text string) StateModel {
+	t.Helper()
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlU}) // clear the prefill
+	m = nm.(StateModel)
+	for _, r := range text {
+		nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = nm.(StateModel)
+	}
+	return m
+}
+
+func TestStateMoveRenamesOneResourceThenReloads(t *testing.T) {
+	m, log := newLoadedStateModel(t, []string{"-state=prod.tfstate"}, testStateJSON)
+	selectStateRow(t, &m, "aws_instance.web")
+	m, _ = pressStateKey(t, m, "M")
+	if !m.moving || m.moveInput.Value() != "aws_instance.web" {
+		t.Fatalf("M should open the prompt prefilled with the address, got moving=%v %q", m.moving, m.moveInput.Value())
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "Move aws_instance.web to:") {
+		t.Errorf("prompt missing:\n%s", view)
+	}
+	m = typeInto(t, m, "aws_instance.frontend")
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+	if m.confirmOp != runner.StateOpMove {
+		t.Fatalf("enter should ask for confirmation, confirmOp = %q (flash %q)", m.confirmOp, m.flash)
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "no infrastructure changes") {
+		t.Errorf("move confirmation should say infrastructure is untouched:\n%s", view)
+	}
+	m, cmd := pressStateKey(t, m, "y")
+	m = runStateCmd(t, m, cmd)
+
+	want := []string{
+		"show -json prod.tfstate",
+		"state mv -state=prod.tfstate aws_instance.web aws_instance.frontend",
+		"show -json prod.tfstate",
+	}
+	if got := readStateCalls(t, log); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("calls =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestStateMoveSelectionIntoModuleKeepsEachLocalAddress(t *testing.T) {
+	m, log := newLoadedStateModel(t, nil, testStateJSON)
+	for _, a := range []string{"aws_instance.web", "module.db.aws_db_instance.main"} {
+		selectStateRow(t, &m, a)
+		m, _ = pressStateKey(t, m, " ")
+	}
+	m, _ = pressStateKey(t, m, "M")
+	m = typeInto(t, m, "module.app")
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m, cmd := pressStateKey(t, nm.(StateModel), "y")
+	runStateCmd(t, m, cmd)
+
+	calls := strings.Join(readStateCalls(t, log), "\n")
+	for _, want := range []string{
+		"state mv module.db.aws_db_instance.main module.app.aws_db_instance.main",
+		"state mv aws_instance.web module.app.aws_instance.web",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in calls:\n%s", want, calls)
+		}
+	}
+}
+
+func TestStateMoveRejectsBadDestinationsAndKeepsPromptOpen(t *testing.T) {
+	m, log := newLoadedStateModel(t, nil, testStateJSON)
+	selectStateRow(t, &m, "aws_instance.web")
+	m, _ = pressStateKey(t, m, "M")
+	m = typeInto(t, m, "data.aws_region.current") // already exists
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+	if !m.moving || m.confirmOp != "" || !strings.Contains(m.flash, "already exists") {
+		t.Fatalf("existing destination: moving=%v confirm=%q flash=%q", m.moving, m.confirmOp, m.flash)
+	}
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = nm.(StateModel)
+	if m.moving {
+		t.Error("esc should close the prompt")
+	}
+	if calls := readStateCalls(t, log); len(calls) != 1 {
+		t.Errorf("nothing but the initial read should have run, got %q", calls)
+	}
+
+	byAddr := m.resourcesByAddress()
+	if _, problem := planMoves(byAddr, []string{"aws_instance.web", "null_resource.k[\"a#b\"]"}, "app"); problem == "" {
+		t.Error("a module destination without module. should be rejected")
+	}
+}

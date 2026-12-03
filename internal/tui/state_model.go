@@ -12,6 +12,7 @@ import (
 
 	"github.com/aymanbagabas/go-osc52/v2"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -49,6 +50,14 @@ type StateModel struct {
 
 	confirmOp      runner.StateOp // "" when no confirmation is pending
 	confirmTargets []string
+	confirmMoves   []runner.StateMove // for confirmOp == StateOpMove
+
+	// moving is true while the 'M' destination prompt is open, for
+	// moveSources (one resource: its new address; several: the module
+	// to move them into).
+	moving      bool
+	moveSources []string
+	moveInput   textinput.Model
 
 	running    bool
 	runningCmd string
@@ -122,6 +131,13 @@ func (m StateModel) loadCmd() tea.Cmd {
 
 func (m StateModel) opCmd(op runner.StateOp, targets []string) tea.Cmd {
 	tfCmd, args := m.tfCmd, m.args
+	if op == runner.StateOpMove {
+		moves := m.confirmMoves
+		return func() tea.Msg {
+			res, err := runner.RunStateMoves(context.Background(), tfCmd, "", args, moves)
+			return stateOpDoneMsg{op: op, targets: targets, result: res, err: err}
+		}
+	}
 	return func() tea.Msg {
 		res, err := runner.RunStateOp(context.Background(), tfCmd, "", args, op, targets)
 		return stateOpDoneMsg{op: op, targets: targets, result: res, err: err}
@@ -155,6 +171,12 @@ func (m StateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 
+	if m.moving { // e.g. the prompt's cursor blink
+		var cmd tea.Cmd
+		m.moveInput, cmd = m.moveInput.Update(msg)
+		nm, vcmd := m.delegate(msg)
+		return nm, tea.Batch(cmd, vcmd)
+	}
 	return m.delegate(msg)
 }
 
@@ -278,6 +300,9 @@ func (m StateModel) treeOwnsKeys() bool {
 }
 
 func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.moving {
+		return m.handleMoveKey(msg)
+	}
 	if m.treeOwnsKeys() {
 		return m.delegate(msg)
 	}
@@ -306,14 +331,16 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if m.confirmOp != "" {
 		op, targets := m.confirmOp, m.confirmTargets
-		m.confirmOp, m.confirmTargets = "", nil
+		cmd := m.opCmd(op, targets)
+		m.runningCmd = describeOp(m.tfCmd, op, targets, m.confirmMoves)
+		m.confirmOp, m.confirmTargets, m.confirmMoves = "", nil, nil
 		if key != "y" {
+			m.runningCmd = ""
 			return m, nil // any other key cancels
 		}
 		m.running = true
-		m.runningCmd = describeOp(m.tfCmd, op, targets)
 		m.flash = ""
-		return m, tea.Batch(m.opCmd(op, targets), m.spinner.Tick)
+		return m, tea.Batch(cmd, m.spinner.Tick)
 	}
 
 	switch key {
@@ -373,6 +400,8 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.askConfirm(runner.StateOpTaint)
 	case "U":
 		return m.askConfirm(runner.StateOpUntaint)
+	case "M":
+		return m.startMove()
 
 	case "r":
 		if m.loading || m.running {
@@ -600,6 +629,9 @@ func (m StateModel) View() string {
 	}
 	v := m.view
 	v.stateStatus = m.statusLine()
+	if m.moving {
+		v.stateFooter = "enter: continue (you'll confirm next) • esc: cancel • ctrl+u: clear"
+	}
 	return v.View()
 }
 
@@ -617,6 +649,10 @@ func (m StateModel) statusLine() string {
 	}
 
 	switch {
+	case m.moving:
+		return banner(updateColor, m.movePrompt()+" "+m.moveInput.View())
+	case m.confirmOp == runner.StateOpMove:
+		return banner(destroyColor, moveConfirmText(m.confirmMoves))
 	case m.confirmOp != "":
 		return banner(destroyColor, confirmText(m.confirmOp, m.confirmTargets))
 	case m.running:
@@ -669,17 +705,29 @@ func confirmText(op runner.StateOp, targets []string) string {
 	return action + ": " + list + " — press 'y' to confirm, any other key to cancel"
 }
 
-func describeOp(tfCmd runner.TFCommand, op runner.StateOp, targets []string) string {
-	sub := string(op)
-	if op == runner.StateOpRemove {
-		sub = "state rm"
+func describeOp(tfCmd runner.TFCommand, op runner.StateOp, targets []string, moves []runner.StateMove) string {
+	switch op {
+	case runner.StateOpMove:
+		if len(moves) == 0 {
+			return fmt.Sprintf("%s state mv", tfCmd)
+		}
+		line := fmt.Sprintf("%s state mv %s %s", tfCmd, moves[0].From, moves[0].To)
+		if len(moves) > 1 {
+			line += fmt.Sprintf(" (+%d more)", len(moves)-1)
+		}
+		return line
+	case runner.StateOpRemove:
+		return fmt.Sprintf("%s state rm %s", tfCmd, strings.Join(targets, " "))
 	}
-	return fmt.Sprintf("%s %s %s", tfCmd, sub, strings.Join(targets, " "))
+	return fmt.Sprintf("%s %s %s", tfCmd, op, strings.Join(targets, " "))
 }
 
 func opVerb(op runner.StateOp) string {
-	if op == runner.StateOpRemove {
+	switch op {
+	case runner.StateOpRemove:
 		return "state rm"
+	case runner.StateOpMove:
+		return "state mv"
 	}
 	return string(op)
 }
@@ -691,6 +739,8 @@ func opPastTense(op runner.StateOp, n int) string {
 		return "Removed " + what + " from state"
 	case runner.StateOpTaint:
 		return "Tainted " + what
+	case runner.StateOpMove:
+		return "Moved " + what + " in state (update the configuration to match, or add a moved block)"
 	default:
 		return "Untainted " + what
 	}
@@ -1038,6 +1088,9 @@ func (m Model) viewStateHeader() string {
 // (rather than abbreviating) when the terminal is narrow. The full
 // reference, navigation keys included, is one '?' away.
 func (m Model) viewStateHelpFooter(maxWidth int, _ string) string {
+	if m.stateFooter != "" {
+		return m.stateFooter
+	}
 	selected := 0
 	if m.stateShared != nil {
 		selected = len(m.stateShared.marks)
@@ -1050,8 +1103,8 @@ func (m Model) viewStateHelpFooter(maxWidth int, _ string) string {
 	// In priority order; each tier drops entries from the end of the
 	// previous one, but no entry is ever shortened into jargon.
 	tiers := [][]string{
-		{"space: select", "ctrl+space: select range", "D: remove from state", "T: taint (replace on next apply)", "U: untaint", "y: copy address", "Y: copy as JSON", "/: search", "r: reload", "?: all keys", "q: quit"},
-		{"space: select", "D: remove from state", "T: taint", "U: untaint", "y: copy address", "/: search", "?: all keys", "q: quit"},
+		{"space: select", "ctrl+space: select range", "D: remove from state", "M: move/rename", "T: taint (replace on next apply)", "U: untaint", "y: copy address", "/: search", "f: filter", "?: all keys", "q: quit"},
+		{"space: select", "D: remove from state", "M: move/rename", "T: taint", "U: untaint", "/: search", "?: all keys", "q: quit"},
 		{"space: select", "D: remove from state", "T: taint", "U: untaint", "?: all keys", "q: quit"},
 		{"space: select", "D: remove", "T: taint", "U: untaint", "?: all keys"},
 		{"?: all keys", "q: quit"},
@@ -1102,6 +1155,7 @@ var stateHelpSections = []struct {
 	}},
 	{"Change state  (acts on the selection, or the resource under the cursor; asks to confirm first)", []stateHelpEntry{
 		{keys: "D", does: "remove from state (state rm): terraform forgets it; the real infrastructure is NOT destroyed", warn: true},
+		{keys: "M", does: "move / rename in state (state mv): one resource to a new address, or a selection into a module", warn: true},
 		{keys: "T", does: "taint: the next apply destroys and re-creates it", warn: true},
 		{keys: "U", does: "untaint: undo a taint, so the next apply leaves it alone", warn: true},
 	}},
@@ -1204,3 +1258,128 @@ var (
 	_ tea.Model            = StateModel{}
 	_ foldtree.RowRenderer = Model{}
 )
+
+// startMove opens the 'M' destination prompt for the current targets:
+// one resource gets its new address (prefilled with the current one),
+// several get the module to move them into (prefilled with their
+// shared module, if any).
+func (m StateModel) startMove() (tea.Model, tea.Cmd) {
+	if m.loading || m.running || !m.shared.loaded {
+		return m, nil
+	}
+	targets := m.targets()
+	if len(targets) == 0 {
+		m.setFlash("Nothing selected", false)
+		return m, m.flashClearCmd(false)
+	}
+	ti := textinput.New()
+	ti.Prompt = ""
+	ti.CharLimit = 512
+	ti.Width = max(20, m.view.bannerWidth()-lipgloss.Width(movePromptFor(targets))-8)
+	if len(targets) == 1 {
+		ti.SetValue(targets[0])
+	} else {
+		ti.Placeholder = "module.name (empty: root module)"
+		ti.SetValue(commonModule(m.resourcesByAddress(), targets))
+	}
+	ti.CursorEnd()
+	ti.Focus()
+	m.moving, m.moveSources, m.moveInput = true, targets, ti
+	return m, textinput.Blink
+}
+
+func movePromptFor(sources []string) string {
+	if len(sources) == 1 {
+		return "Move " + sources[0] + " to:"
+	}
+	return fmt.Sprintf("Move %d resources into module:", len(sources))
+}
+
+func (m StateModel) movePrompt() string { return movePromptFor(m.moveSources) }
+
+// handleMoveKey drives the destination prompt; enter validates it and
+// moves on to the usual y/any-key confirmation.
+func (m StateModel) handleMoveKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		m.moving = false
+		return m, nil
+	case "enter":
+		moves, problem := planMoves(m.resourcesByAddress(), m.moveSources, strings.TrimSpace(m.moveInput.Value()))
+		if problem != "" {
+			m.setFlash("✗ "+problem, true)
+			return m, m.flashClearCmd(true) // prompt stays open to fix it
+		}
+		m.moving = false
+		m.confirmOp, m.confirmTargets, m.confirmMoves = runner.StateOpMove, m.moveSources, moves
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.moveInput, cmd = m.moveInput.Update(msg)
+	m.flash = ""
+	return m, cmd
+}
+
+// planMoves turns the prompt's value into state mv pairs, or explains
+// what's wrong with it. One source: dest is its new address. Several:
+// dest is a module ("" for the root), and each resource keeps its own
+// address within it.
+func planMoves(byAddr map[string]tfplan.Resource, sources []string, dest string) ([]runner.StateMove, string) {
+	var moves []runner.StateMove
+	if len(sources) == 1 {
+		switch {
+		case dest == "":
+			return nil, "Type the new address"
+		case dest == sources[0]:
+			return nil, "That's the current address; type a different one"
+		case byAddr[dest].Address != "":
+			return nil, dest + " already exists in state"
+		}
+		return []runner.StateMove{{From: sources[0], To: dest}}, ""
+	}
+	if dest != "" && !strings.HasPrefix(dest, "module.") {
+		return nil, "A module address starts with module. (e.g. module.app), or leave it empty for the root module"
+	}
+	for _, src := range sources {
+		r := byAddr[src]
+		local := src
+		if r.ModuleAddress != "" {
+			local = strings.TrimPrefix(src, r.ModuleAddress+".")
+		}
+		to := local
+		if dest != "" {
+			to = dest + "." + local
+		}
+		if to == src {
+			continue // already there
+		}
+		if byAddr[to].Address != "" {
+			return nil, to + " already exists in state"
+		}
+		moves = append(moves, runner.StateMove{From: src, To: to})
+	}
+	if len(moves) == 0 {
+		return nil, "Every selected resource is already in that module"
+	}
+	return moves, ""
+}
+
+// commonModule returns the module every target is in, or "".
+func commonModule(byAddr map[string]tfplan.Resource, targets []string) string {
+	mod := byAddr[targets[0]].ModuleAddress
+	for _, t := range targets[1:] {
+		if byAddr[t].ModuleAddress != mod {
+			return ""
+		}
+	}
+	return mod
+}
+
+func moveConfirmText(moves []runner.StateMove) string {
+	list := moves[0].From + " → " + moves[0].To
+	if len(moves) > 1 {
+		list += fmt.Sprintf(", +%d more", len(moves)-1)
+	}
+	return fmt.Sprintf("⚠ Move %s in state (no infrastructure changes; update the configuration to match): %s — press 'y' to confirm, any other key to cancel",
+		countNoun(len(moves), "resource", "resources"), list)
+}

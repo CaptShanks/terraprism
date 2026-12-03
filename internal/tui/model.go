@@ -89,6 +89,10 @@ type Model struct {
 	// TreeView renders through the Model snapshot it was built with, so
 	// a plain field updated later would never reach it.
 	stateShared *stateShared
+	// stateFooter, when set, replaces the state-mode help footer (e.g.
+	// the keys of an open prompt).
+	stateFooter string
+
 	// stateStatus is the pre-rendered status line shown under the
 	// summary in state mode (loading spinner, confirmation, result).
 	stateStatus string

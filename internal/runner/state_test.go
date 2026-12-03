@@ -190,3 +190,45 @@ func TestRunStateOpRejectsEmptyAddressList(t *testing.T) {
 		t.Fatal("expected an error for no addresses")
 	}
 }
+
+func TestRunStateMovesRunsOncePerPairWithFlags(t *testing.T) {
+	bin, log := writeFakeStateTF(t)
+	sa := ParseStateArgs([]string{"-state=a.tfstate", "-id=xyz"})
+	moves := []StateMove{{"aws_s3_bucket.a", "module.data.aws_s3_bucket.a"}, {"aws_s3_bucket.b", "module.data.aws_s3_bucket.b"}}
+
+	res, err := RunStateMoves(context.Background(), TFCommand(bin), "", sa, moves)
+	if err != nil {
+		t.Fatalf("RunStateMoves: %v", err)
+	}
+	want := []string{
+		"state mv -state=a.tfstate aws_s3_bucket.a module.data.aws_s3_bucket.a",
+		"state mv -state=a.tfstate aws_s3_bucket.b module.data.aws_s3_bucket.b",
+	}
+	if got := readCalls(t, log); !reflect.DeepEqual(got, want) {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+	if len(res.Steps) != 2 {
+		t.Errorf("Steps = %+v", res.Steps)
+	}
+}
+
+func TestRunStateMovesStopsAtFirstFailure(t *testing.T) {
+	bin, log := writeFakeStateTF(t)
+	t.Setenv("FAKE_TF_FAIL_ON", "b.y")
+	moves := []StateMove{{"a.x", "a.x2"}, {"b.y", "b.y2"}, {"c.z", "c.z2"}}
+	if _, err := RunStateMoves(context.Background(), TFCommand(bin), "", StateArgs{}, moves); err == nil || !strings.Contains(err.Error(), "b.y") {
+		t.Fatalf("err = %v, want failure naming b.y", err)
+	}
+	if got := readCalls(t, log); len(got) != 2 {
+		t.Errorf("calls = %q, want 2 (stop after the failing one)", got)
+	}
+}
+
+func TestRunStateMovesRejectsEmptyAddresses(t *testing.T) {
+	t.Parallel()
+	for _, moves := range [][]StateMove{nil, {{"a.x", ""}}, {{"", "a.y"}}} {
+		if _, err := RunStateMoves(context.Background(), TFCommand("unused"), "", StateArgs{}, moves); err == nil {
+			t.Errorf("RunStateMoves(%v): expected an error", moves)
+		}
+	}
+}

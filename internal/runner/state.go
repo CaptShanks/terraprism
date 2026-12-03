@@ -104,7 +104,16 @@ const (
 	StateOpTaint StateOp = "taint"
 	// StateOpUntaint runs `untaint`, clearing a taint mark.
 	StateOpUntaint StateOp = "untaint"
+	// StateOpMove runs `state mv` (see RunStateMoves), renaming a
+	// resource in state or moving it into or out of a module, without
+	// touching real infrastructure.
+	StateOpMove StateOp = "mv"
 )
+
+// StateMove is one `state mv` source/destination pair.
+type StateMove struct {
+	From, To string
+}
 
 // StateOpStep is one subprocess a RunStateOp call ran.
 type StateOpStep struct {
@@ -144,6 +153,31 @@ func RunStateOp(ctx context.Context, cmd TFCommand, dir string, sa StateArgs, op
 		return res, fmt.Errorf("unknown state operation %q", op)
 	}
 
+	return runInvocations(ctx, cmd, dir, invocations)
+}
+
+// RunStateMoves runs one `state mv <from> <to>` per move, in order,
+// stopping at the first failure (the error names the failing command;
+// Steps holds every invocation run up to and including it).
+func RunStateMoves(ctx context.Context, cmd TFCommand, dir string, sa StateArgs, moves []StateMove) (StateOpResult, error) {
+	if len(moves) == 0 {
+		return StateOpResult{}, errors.New("no moves given")
+	}
+	var invocations [][]string
+	for _, mv := range moves {
+		if mv.From == "" || mv.To == "" {
+			return StateOpResult{}, fmt.Errorf("state mv needs a source and a destination, got %q -> %q", mv.From, mv.To)
+		}
+		args := append([]string{"state", "mv"}, sa.mutatingFlags()...)
+		invocations = append(invocations, append(args, mv.From, mv.To))
+	}
+	return runInvocations(ctx, cmd, dir, invocations)
+}
+
+// runInvocations runs each argument list as one subprocess, stopping at
+// the first failure.
+func runInvocations(ctx context.Context, cmd TFCommand, dir string, invocations [][]string) (StateOpResult, error) {
+	var res StateOpResult
 	for _, args := range invocations {
 		line := strings.Join(append([]string{string(cmd)}, args...), " ")
 		c := exec.CommandContext(ctx, string(cmd), args...)

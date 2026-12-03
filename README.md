@@ -106,7 +106,7 @@ terraprism state list -state=prod.tfstate  # a local state file
 
 All three subcommands open the same explorer, with resources grouped by type under foldable, color-coded headers. The whole state is read with a single `terraform show -json`, so it opens immediately and stays fast on large states. Address arguments narrow what's shown the way `terraform state list <address>` does, and a single matching resource opens expanded.
 
-Use **Space** to select resources (**Ctrl+Space** selects a range), then **D** (`state rm`), **T** (taint), or **U** (untaint). Each asks for confirmation, then the explorer reloads the state. **?** opens a reference of every key, each described in plain words. **/** searches addresses and identifying values (`id`, `arn`, `name`, ...), so a cloud ID pasted from a console finds its resource; every word of the query must appear as typed (no fuzzy matching), and when the match is in a value rather than the address, the row shows that value. Secrets are redacted until you press **x**. Every command run, with its output, is logged in the output pane (**o**). Other state subcommands (`state mv`, `state pull`, etc.) pass through to terraform/tofu.
+Use **Space** to select resources (**Ctrl+Space** selects a range), then **D** (`state rm`), **M** (`state mv`: rename, or move into a module), **T** (taint), or **U** (untaint). Each asks for confirmation, then the explorer reloads the state. **?** opens a reference of every key, each described in plain words. **/** searches addresses and identifying values (`id`, `arn`, `name`, ...), so a cloud ID pasted from a console finds its resource; every word of the query must appear as typed (no fuzzy matching), and when the match is in a value rather than the address, the row shows that value. Secrets are redacted until you press **x**. Every command run, with its output, is logged in the output pane (**o**). Other state subcommands (`state mv`, `state pull`, etc.) pass through to terraform/tofu.
 
 ### Pipe Mode
 
@@ -226,19 +226,22 @@ Navigation and folding work exactly as in the plan view (`j`/`k`, `l`/`h`, `Ente
 
 | Key | Action |
 |-----|--------|
-| `?` | Show every key with a plain-words description (any key closes it) |
 | `Space` | Select/unselect the resource under the cursor (works from any of its attribute rows); on a type group's header, the whole group |
 | `Ctrl+Space` | Select a range, from the last-selected resource to the cursor |
 | `D` | `state rm` the selected resources, or the one under the cursor (confirmation required; infrastructure is not destroyed) |
+| `M` | Move/rename in state (`state mv`): one resource to a new address, or the selection into a module (`module.app`, or empty for the root); confirmation required, infrastructure is not touched |
 | `T` | Taint (confirmation required; skips data sources and already-tainted resources) |
 | `U` | Untaint (confirmation required; only tainted resources) |
 | `y` | Copy the target addresses (OSC 52) |
 | `Y` | Copy the resource under the cursor as JSON (secrets redacted unless revealed with `x`) |
 | `r` | Reload the state |
 | `x` | Reveal/hide sensitive values |
-| `s` | Sort (state order, address, type, module) |
+| `s` | Sort (state order, address, type, module) within each type group |
+| `f` | Show only managed resources, data sources, tainted, or deposed |
+| `[` / `]` | Jump to the previous/next resource type group |
+| `?` | Every key with a plain-words description, plus what the row colors and symbols mean |
 | `o` | Show/hide the log of state commands run and their output |
-| `Esc` | Clear the selection or the search |
+| `Esc` | Clear the selection, then the filter, then the search |
 | `q` | Quit (disabled while a state command is running) |
 
 ### Other

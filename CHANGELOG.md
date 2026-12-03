@@ -52,12 +52,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by module, `Y` to copy a resource as JSON, `r` to reload, address
   arguments as filters (`terraprism state show module.vpc`), and an
   output pane logging every state command and its output.
+- State explorer `M`: move or rename in state (`state mv`). One resource
+  gets a new address (prompt prefilled with the current one); a
+  selection moves into a module, each resource keeping its own address
+  within it. Destinations already in state are rejected before anything
+  runs; confirmation required, infrastructure untouched.
+- State explorer `f` filters to managed resources, data sources,
+  tainted or deposed; `[`/`]` jump between resource type groups.
 - State explorer `?` key reference: every key grouped by task with a
-  plain-words description, including what `D`/`T`/`U` do to real
-  infrastructure.
+  plain-words description, including what `D`/`M`/`T`/`U` do to real
+  infrastructure, and a legend for the row colors and symbols. Scrolls
+  with `j`/`k` on short terminals.
 
 ### Fixed
 
+- Plan and state views: an applied search, an active filter, a sort
+  status line or a plan/apply banner each added lines the layout didn't
+  budget for, so the screen grew past the terminal and pushed the title
+  off the top.
 - State explorer: building the tree for a real 434-resource state took
   ~250ms on every load, reload and sort (now ~50ms), because word-wrapping
   long single-token values (base64, certificates) was quadratic in their
