@@ -399,3 +399,14 @@ func TestTreeViewRefreshShowsDirectStateChange(t *testing.T) {
 		t.Errorf("alpha.1 should show after expanding alpha:\n%s", tv.View())
 	}
 }
+
+func TestTreeViewSetMatcherStopsScatteredLetterMatches(t *testing.T) {
+	tv := newTestTreeView(40, 10)
+	tv.SetMatcher(SubstringMatch)
+	sendKey(tv, "/")
+	sendKey(tv, "b")
+	sendKey(tv, "t") // "bt" is a subsequence of "beta", not a substring
+	if view := tv.View(); strings.Contains(view, "beta") {
+		t.Fatalf("substring matcher should not match scattered letters, got:\n%s", view)
+	}
+}

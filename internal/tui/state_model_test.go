@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/CaptShanks/terraprism/internal/runner"
 	"github.com/CaptShanks/terraprism/internal/tfplan"
@@ -265,13 +266,17 @@ func TestStateExplorerSearchMatchesResourceID(t *testing.T) {
 	}
 	m, _ = pressStateKey(t, m, "enter")
 
-	rows := m.view.treeView.State().Rows()
-	if len(rows) == 0 || rows[0].ID != "aws_instance.web" {
-		ids := make([]string, len(rows))
-		for i, r := range rows {
-			ids[i] = r.ID
+	var resources []string
+	for _, r := range m.view.treeView.State().Rows() {
+		if info, ok := r.Payload.(rowInfo); ok && info.kind == rowResource {
+			resources = append(resources, r.ID)
 		}
-		t.Errorf("search by id rows = %q, want aws_instance.web first", ids)
+	}
+	if strings.Join(resources, ",") != "aws_instance.web" {
+		t.Errorf("search by id shows resources %q, want only aws_instance.web", resources)
+	}
+	if id, _ := m.view.treeView.State().SelectedID(); id != "aws_instance.web" {
+		t.Errorf("cursor on %q, want the matching resource (not its group header)", id)
 	}
 }
 
@@ -515,17 +520,218 @@ func TestViewsFitTerminalHeight(t *testing.T) {
 
 func TestStateExplorerCtrlSpaceMarksRangeFromAnchor(t *testing.T) {
 	m, _ := newLoadedStateModel(t, nil, testStateJSON)
-	selectStateRow(t, &m, "data.aws_region.current")
+	// On screen, grouped by type: aws_db_instance, aws_instance,
+	// null_resource, then data.aws_region.
+	selectStateRow(t, &m, "aws_instance.web")
 	m, _ = pressStateKey(t, m, " ")
-	selectStateRow(t, &m, "module.db.aws_db_instance.main")
+	selectStateRow(t, &m, "data.aws_region.current")
 	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlAt})
 	m = nm.(StateModel)
 
-	want := []string{"data.aws_region.current", `null_resource.k["a#b"]`, "module.db.aws_db_instance.main"}
-	if got := m.targets(); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("targets after range mark = %q, want %q", got, want)
+	for _, a := range []string{"aws_instance.web", `null_resource.k["a#b"]`, "data.aws_region.current"} {
+		if !m.shared.marks[a] {
+			t.Errorf("%s is between the anchor and the cursor but wasn't selected", a)
+		}
 	}
-	if m.shared.marks["aws_instance.web"] {
-		t.Error("resource above the anchor must not be marked")
+	if m.shared.marks["module.db.aws_db_instance.main"] {
+		t.Error("resource above the anchor must not be selected")
+	}
+}
+
+func typeStateSearch(t *testing.T, m StateModel, query string) StateModel {
+	t.Helper()
+	m, _ = pressStateKey(t, m, "/")
+	for _, r := range query {
+		m, _ = pressStateKey(t, m, string(r))
+	}
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	return nm.(StateModel)
+}
+
+// Regression: fuzzy (subsequence) search matched letters scattered
+// across a resource's address and ARN, so short queries returned most
+// of a real state. State search matches whole words instead.
+func TestStateSearchDoesNotMatchScatteredLetters(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	m = typeStateSearch(t, m, "wb") // w...b is in "aws_instance.web"
+	if view := stripANSI(m.View()); strings.Contains(view, "aws_instance.web") {
+		t.Errorf("scattered letters should not match:\n%s", view)
+	}
+}
+
+func TestStateSearchRequiresEveryWord(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	m = typeStateSearch(t, m, "db main")
+	view := stripANSI(m.View())
+	if !strings.Contains(view, "module.db.aws_db_instance.main") {
+		t.Errorf("resource with both words missing:\n%s", view)
+	}
+	for _, other := range []string{"aws_instance.web", "data.aws_region.current"} {
+		if strings.Contains(view, other) {
+			t.Errorf("%s matches only some words but was shown:\n%s", other, view)
+		}
+	}
+}
+
+// A search that matched a value rather than the address shows which
+// value, so the row explains why it's in the results.
+func TestStateSearchShowsMatchedValueWhenAddressDoesNotMatch(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	m = typeStateSearch(t, m, "abc123")
+	if view := stripANSI(m.View()); !strings.Contains(view, "id: i-0abc123") {
+		t.Errorf("matched id not shown on the row:\n%s", view)
+	}
+}
+
+func TestStateFooterSpellsOutActions(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	for _, width := range []int{200, 120, 80, 60} {
+		nm, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+		footer := nm.(StateModel).view.viewHelpFooter()
+		if !strings.Contains(footer, "?: all keys") {
+			t.Errorf("width %d: footer has no pointer to the key reference: %q", width, footer)
+		}
+		for _, cryptic := range []string{"D rm", "T/U taint", "j/k •", "space mark"} {
+			if strings.Contains(footer, cryptic) {
+				t.Errorf("width %d: footer still abbreviates (%q): %q", width, cryptic, footer)
+			}
+		}
+	}
+}
+
+func TestStateHelpScreenFitsTerminalAndAnyKeyCloses(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	for _, height := range []int{50, 20} {
+		nm, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: height})
+		hm, _ := pressStateKey(t, nm.(StateModel), "?")
+		view := stripANSI(hm.View())
+		if got := strings.Count(view, "\n") + 1; got != height {
+			t.Errorf("help screen is %d lines, want %d", got, height)
+		}
+		if !strings.Contains(view, "State explorer keys") {
+			t.Fatalf("help screen not shown:\n%s", view)
+		}
+		if height == 50 && !strings.Contains(view, "the real infrastructure is NOT destroyed") {
+			t.Errorf("D's description missing:\n%s", view)
+		}
+		closed, _ := pressStateKey(t, hm, "j")
+		if strings.Contains(stripANSI(closed.View()), "State explorer keys") {
+			t.Error("any key should close the help screen")
+		}
+	}
+}
+
+// The state explorer's loading screen matches `terraprism plan`'s: the
+// running-command banner plus the output pane, which hides itself once
+// the state is shown.
+func TestStateLoadingScreenMatchesPlanAndPaneHidesAfterLoad(t *testing.T) {
+	bin, _ := writeFakeStateScript(t, testStateJSON)
+	m := NewStateModel(runner.TFCommand(bin), nil, "")
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = nm.(StateModel)
+
+	loading := m.View()
+	if got := strings.Count(loading, "\n") + 1; got != 30 {
+		t.Errorf("loading screen is %d lines, want 30", got)
+	}
+	plain := stripANSI(loading)
+	if !strings.Contains(plain, "Running "+bin[:20]) { // the temp path is long enough to be cut off
+		t.Errorf("loading banner missing:\n%s", plain)
+	}
+	if !strings.Contains(plain, "State Command Output") || !strings.Contains(plain, "$ "+bin[:20]) {
+		t.Errorf("output pane should be open while loading:\n%s", plain)
+	}
+
+	m = runStateCmd(t, m, m.loadCmd())
+	if m.view.outputPane.Visible() {
+		t.Error("output pane should hide once the state is shown")
+	}
+	if got := strings.Count(m.View(), "\n") + 1; got != 30 {
+		t.Errorf("loaded screen is %d lines, want 30", got)
+	}
+}
+
+// Rows use the plan view's action vocabulary: data sources read (≤), a
+// tainted resource is replaced on the next apply (±).
+func TestStateRowsUsePlanActionSymbols(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	selectStateRow(t, &m, "module.db.aws_db_instance.main") // move the cursor off the rows checked
+	view := stripANSI(m.View())
+	for _, want := range []string{
+		"≤ data.aws_region.current",
+		"± aws_instance.web tainted, will be replaced on next apply",
+		"• null_resource.k",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("missing %q in:\n%s", want, view)
+		}
+	}
+}
+
+func stateRowIDs(m StateModel) []string {
+	var ids []string
+	for _, r := range m.view.treeView.State().Rows() {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+func TestStateResourcesGroupedByTypeWithAlternatingColors(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	want := []string{
+		"type:aws_db_instance", "module.db.aws_db_instance.main",
+		"type:aws_instance", "aws_instance.web",
+		"type:null_resource", `null_resource.k["a#b"]`,
+		"type:data.aws_region", "data.aws_region.current",
+	}
+	if got := stateRowIDs(m); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("rows = %q, want %q (managed types A-Z, then data sources)", got, want)
+	}
+	var prev lipgloss.TerminalColor
+	for _, r := range m.view.treeView.State().Rows() {
+		info := r.Payload.(rowInfo)
+		if info.kind != rowStateGroup {
+			continue
+		}
+		if prev != nil && info.group.color == prev {
+			t.Errorf("group %s has the same color as the group before it", info.group.key)
+		}
+		prev = info.group.color
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "▼ aws_instance (1)") {
+		t.Errorf("group header with count missing:\n%s", view)
+	}
+}
+
+func TestStateSpaceOnGroupHeaderSelectsWholeGroup(t *testing.T) {
+	two := strings.Replace(testStateJSON, `"values": {"id": "42"}, "sensitive_values": {}}`,
+		`"values": {"id": "42"}, "sensitive_values": {}},
+      {"address": "null_resource.z", "mode": "managed", "type": "null_resource", "name": "z",
+       "provider_name": "registry.terraform.io/hashicorp/null", "schema_version": 0,
+       "values": {"id": "43"}, "sensitive_values": {}}`, 1)
+	m, _ := newLoadedStateModel(t, nil, two)
+	selectStateRow(t, &m, "type:null_resource")
+	m, _ = pressStateKey(t, m, " ")
+	if !m.shared.marks[`null_resource.k["a#b"]`] || !m.shared.marks["null_resource.z"] || len(m.shared.marks) != 2 {
+		t.Fatalf("space on the group header should select exactly its resources, got %v", m.shared.marks)
+	}
+	m, _ = pressStateKey(t, m, " ")
+	if len(m.shared.marks) != 0 {
+		t.Errorf("second space should unselect the group, got %v", m.shared.marks)
+	}
+}
+
+// Search inside groups: a group stays while any of its resources match,
+// shows only those, and opens even if the user had folded it.
+func TestStateSearchFiltersInsideGroups(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	m.view.treeView.State().SetCollapsed("type:aws_instance", true)
+	m = typeStateSearch(t, m, "web")
+	want := []string{"type:aws_instance", "aws_instance.web"}
+	if got := stateRowIDs(m); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("rows = %q, want %q", got, want)
+	}
+	if !strings.Contains(stripANSI(m.View()), "(1/1 matches)") {
+		t.Errorf("match count should count resources, not group headers:\n%s", stripANSI(m.View()))
 	}
 }

@@ -18,6 +18,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - State explorer keys: `D`/`T`/`U` (were `d`/`x`, `t`, `u`) for
   rm/taint/untaint, since `d`/`u` now page like the plan view. `Enter`
   expands a resource in place instead of opening a separate detail view.
+- State explorer search matches every word of the query as typed instead
+  of fuzzy letters. Fuzzy matching over ARNs and ids accepted most of a
+  real state (`kms` matched 300 of 434 resources containing no "kms").
+  Each word is highlighted, and a row matched by its id/arn/name rather
+  than its address shows that value.
+- State explorer footer spells out what each key does (`D: remove from
+  state`, `T: taint (replace on next apply)`) instead of abbreviations,
+  dropping less-used keys on narrow terminals rather than shortening
+  them; "marked" is now "selected".
+- State explorer looks like the plan/apply view: rows use the plan's
+  action palette and symbols (data sources `≤` in the read color, tainted
+  `±` "will be replaced on next apply", deposed `-` "will be destroyed on
+  next apply"), status messages are the plan/apply full-width banners,
+  and loading shows the same running-command banner with the output pane
+  open, hiding it once the state is shown.
+- State explorer groups resources by type (`aws_iam_role (30)`,
+  `data.aws_partition (34)`), managed types first, each group a foldable
+  header in its own color with its resources in that color, so groups
+  read as blocks. Neighboring groups always differ; tainted and deposed
+  resources keep their warning colors. Space on a group header selects
+  or unselects the whole group. Search matches the resources inside
+  groups, opens the groups holding a match, and puts the cursor on the
+  first match.
 
 ### Added
 
@@ -25,13 +48,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pretty-printed, multi-line strings and user_data readable), secrets
   redacted until `x`, tainted/deposed badges and each resource's id on
   its row, a header summary (resources, data sources, modules, tainted,
-  marked), search by identifying values (`id`, `arn`, `name`, ...), sort
+  selected), search by identifying values (`id`, `arn`, `name`, ...), sort
   by module, `Y` to copy a resource as JSON, `r` to reload, address
   arguments as filters (`terraprism state show module.vpc`), and an
   output pane logging every state command and its output.
+- State explorer `?` key reference: every key grouped by task with a
+  plain-words description, including what `D`/`T`/`U` do to real
+  infrastructure.
 
 ### Fixed
 
+- State explorer: building the tree for a real 434-resource state took
+  ~250ms on every load, reload and sort (now ~50ms), because word-wrapping
+  long single-token values (base64, certificates) was quadratic in their
+  length. Values over 4KB are shown as a 1,000-character preview.
 - Plan and state views rendered 2 lines taller than the terminal, which
   pushed the title off the top of the screen.
 - The plan view's first frame could show every resource expanded until

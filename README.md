@@ -104,9 +104,9 @@ terraprism state show module.vpc           # only resources under module.vpc
 terraprism state list -state=prod.tfstate  # a local state file
 ```
 
-All three subcommands open the same explorer. The whole state is read with a single `terraform show -json`, so it opens immediately and stays fast on large states. Address arguments narrow what's shown the way `terraform state list <address>` does, and a single matching resource opens expanded.
+All three subcommands open the same explorer, with resources grouped by type under foldable, color-coded headers. The whole state is read with a single `terraform show -json`, so it opens immediately and stays fast on large states. Address arguments narrow what's shown the way `terraform state list <address>` does, and a single matching resource opens expanded.
 
-Use **Space** to mark resources (**Ctrl+Space** marks a range), then **D** (`state rm`), **T** (taint), or **U** (untaint). Each asks for confirmation, then the explorer reloads the state. **/** searches addresses and identifying values (`id`, `arn`, `name`, ...), so a cloud ID pasted from a console finds its resource. Secrets are redacted until you press **x**. Every command run, with its output, is logged in the output pane (**o**). Other state subcommands (`state mv`, `state pull`, etc.) pass through to terraform/tofu.
+Use **Space** to select resources (**Ctrl+Space** selects a range), then **D** (`state rm`), **T** (taint), or **U** (untaint). Each asks for confirmation, then the explorer reloads the state. **?** opens a reference of every key, each described in plain words. **/** searches addresses and identifying values (`id`, `arn`, `name`, ...), so a cloud ID pasted from a console finds its resource; every word of the query must appear as typed (no fuzzy matching), and when the match is in a value rather than the address, the row shows that value. Secrets are redacted until you press **x**. Every command run, with its output, is logged in the output pane (**o**). Other state subcommands (`state mv`, `state pull`, etc.) pass through to terraform/tofu.
 
 ### Pipe Mode
 
@@ -222,13 +222,14 @@ disabled for the duration of either so a running `terraform`/`tofu`
 process is never orphaned.
 
 ### State Mode (state list/show/rm)
-Navigation, folding, and search work exactly as in the plan view (`j`/`k`, `l`/`h`, `Enter`, `e`/`c`, `E`/`C`, `d`/`u`, `gg`/`G`, `/`, `n`/`N`). In addition:
+Navigation and folding work exactly as in the plan view (`j`/`k`, `l`/`h`, `Enter`, `e`/`c`, `E`/`C`, `d`/`u`, `gg`/`G`, `n`/`N`). Search (`/`) matches whole words rather than fuzzy letters. In addition:
 
 | Key | Action |
 |-----|--------|
-| `Space` | Mark/unmark the resource under the cursor (works from any of its attribute rows) |
-| `Ctrl+Space` | Mark a range, from the last-marked resource to the cursor |
-| `D` | `state rm` the marked resources, or the one under the cursor (confirmation required; infrastructure is not destroyed) |
+| `?` | Show every key with a plain-words description (any key closes it) |
+| `Space` | Select/unselect the resource under the cursor (works from any of its attribute rows); on a type group's header, the whole group |
+| `Ctrl+Space` | Select a range, from the last-selected resource to the cursor |
+| `D` | `state rm` the selected resources, or the one under the cursor (confirmation required; infrastructure is not destroyed) |
 | `T` | Taint (confirmation required; skips data sources and already-tainted resources) |
 | `U` | Untaint (confirmation required; only tainted resources) |
 | `y` | Copy the target addresses (OSC 52) |
@@ -237,7 +238,7 @@ Navigation, folding, and search work exactly as in the plan view (`j`/`k`, `l`/`
 | `x` | Reveal/hide sensitive values |
 | `s` | Sort (state order, address, type, module) |
 | `o` | Show/hide the log of state commands run and their output |
-| `Esc` | Clear marks or the search |
+| `Esc` | Clear the selection or the search |
 | `q` | Quit (disabled while a state command is running) |
 
 ### Other

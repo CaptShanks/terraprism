@@ -21,6 +21,7 @@ const (
 	rowUnchangedNote  // synthetic: one collapsed run of ActionNoOp attrs
 	rowSensitive
 	rowUserdata
+	rowStateGroup // state mode: a resource-type group header
 )
 
 // rowInfo carries everything the flat-loop renderer needs for one row,
@@ -36,6 +37,10 @@ type rowInfo struct {
 	attr     tfplan.Attribute
 	text     string
 	keyed    bool // for rowContainerHeader/rowMultilineHeader, rendered fresh each call
+
+	// group is the resource-type group a state-mode rowStateGroup (or a
+	// resource inside one) belongs to; nil outside state mode.
+	group *stateGroup
 
 	// searchExtra is appended to a rowResource's search text. State mode
 	// fills it with the resource's identifying values (id, arn, name...)
@@ -91,7 +96,14 @@ func stateSearchExtra(r tfplan.Resource) string {
 // level, the same way foldtree itself prevents it at the cursor/scroll
 // level.
 func (m *Model) buildResourceNode(r tfplan.Resource) foldtree.Node {
-	info := rowInfo{kind: rowResource, resource: r}
+	return m.buildResourceNodeAt(r, 0, nil)
+}
+
+// buildResourceNodeAt is buildResourceNode for a resource at tree depth
+// depth (1 inside a state-mode type group), so its attributes indent
+// one level deeper than it.
+func (m *Model) buildResourceNodeAt(r tfplan.Resource, depth int, g *stateGroup) foldtree.Node {
+	info := rowInfo{kind: rowResource, resource: r, group: g}
 	if m.stateMode {
 		info.searchExtra = stateSearchExtra(r)
 	}
@@ -100,9 +112,13 @@ func (m *Model) buildResourceNode(r tfplan.Resource) foldtree.Node {
 		Height:      1,
 		Collapsible: true,
 		Payload:     info,
-		Children:    m.buildAttributeNodes(r.Address, r.Attributes, 1, true),
+		Children:    m.buildAttributeNodes(r.Address, r.Attributes, depth+1, true),
 	}
 }
+
+// GroupsChildren implements foldtree.Grouping: a state-mode type group
+// only groups resources, so search matches the resources inside it.
+func (info rowInfo) GroupsChildren() bool { return info.kind == rowStateGroup }
 
 // buildAttributeNodes recursively converts attrs into foldtree.Nodes.
 // depth/keyed match renderAttributeTree's own parameters exactly (keyed

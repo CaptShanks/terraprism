@@ -277,7 +277,12 @@ func newStateViewModel(version string, shared *stateShared) Model {
 		stateMode:       true,
 		stateShared:     shared,
 	}
-	m.treeView = *foldtree.NewTreeView(m)
+	tv := foldtree.NewTreeView(m)
+	// Exact (substring) words, not fuzzy: a subsequence match over ARNs
+	// and ids accepts almost every resource.
+	tv.SetMatcher(foldtree.SubstringMatch)
+	tv.SetSearchPlaceholder("words in the address, id, arn or name")
+	m.treeView = *tv
 	m.outputPane = *foldtree.NewLogPane()
 	m.outputPane.SetTitle("State Command Output")
 	return m
@@ -429,6 +434,9 @@ func (m Model) chromeHeight() (header, footer int) {
 	// bottom margin (state mode: the always-reserved status line instead,
 	// so the layout never jumps) + the blank line before the tree.
 	header = 6
+	if m.stateMode {
+		header = 7 // + the always-reserved status banner line
+	}
 	footer = 3 // blank line (help's top margin) + help text + appStyle's bottom padding
 	if m.updateAvailable != "" {
 		footer = 4 // +1 for update nudge line
@@ -989,9 +997,14 @@ func (m Model) handleSortKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // is handled entirely inside treeView and needs no rebuild of its own.
 func (m *Model) rebuildTree() {
 	displayed := m.sortedResources()
-	roots := make([]foldtree.Node, len(displayed))
-	for i, idx := range displayed {
-		roots[i] = m.buildResourceNode(m.plan.Resources[idx])
+	var roots []foldtree.Node
+	if m.stateMode {
+		roots = m.buildStateGroups(displayed)
+	} else {
+		roots = make([]foldtree.Node, len(displayed))
+		for i, idx := range displayed {
+			roots[i] = m.buildResourceNode(m.plan.Resources[idx])
+		}
 	}
 
 	// Default fold state goes in before SetTree (collapse state is keyed
@@ -1050,9 +1063,12 @@ func (m *Model) applyDefaultCollapse(nav *foldtree.State, roots []foldtree.Node)
 func (m Model) RenderRow(row foldtree.Row, selected bool, width int, searchQuery string) string {
 	info, _ := row.Payload.(rowInfo)
 	switch info.kind {
+	case rowStateGroup:
+		return m.renderStateGroupLine(info.group, !row.Collapsed, selected, width)
+
 	case rowResource:
 		if m.stateMode {
-			return m.renderStateResourceLine(info.resource, !row.Collapsed, selected, width, searchQuery)
+			return m.renderStateResourceLine(info.resource, info.group, row.Depth, !row.Collapsed, selected, width, searchQuery)
 		}
 		if selected {
 			return m.renderSelectedResourceLine(info.resource, !row.Collapsed, width)
@@ -1300,6 +1316,69 @@ func renderDiffLines(b *strings.Builder, diff []DiffLine, indent string, maxWidt
 	}
 }
 
+// stateLongValueBytes is the size above which state mode shows only a
+// preview (stateLongValuePreview characters) of a string value.
+const (
+	stateLongValueBytes   = 4096
+	stateLongValuePreview = 1000
+)
+
+// wrapPlain greedily wraps plain (ANSI-free, single-line) text to width
+// runes per line, breaking at spaces and hard-breaking any word longer
+// than a line. It is linear in len(s): wordwrap.String re-measures its
+// whole pending word for every rune, which made state values holding
+// one long token (base64, certificates, tokens) quadratic to wrap.
+func wrapPlain(s string, width int) []string {
+	if width <= 0 {
+		return []string{s}
+	}
+	var lines []string
+	var line []rune
+	for _, word := range strings.Split(s, " ") {
+		w := []rune(word)
+		switch {
+		case len(line) == 0:
+		case len(line)+1+len(w) <= width:
+			line = append(line, ' ')
+		default:
+			lines = append(lines, string(line))
+			line = line[:0]
+		}
+		for len(line)+len(w) > width {
+			n := width - len(line)
+			line = append(line, w[:n]...)
+			lines = append(lines, string(line))
+			line, w = line[:0], w[n:]
+		}
+		line = append(line, w...)
+	}
+	return append(lines, string(line))
+}
+
+// previewRunes returns s's first n runes followed by "…".
+func previewRunes(s string, n int) string {
+	i := 0
+	for pos := range s {
+		if i == n {
+			return s[:pos] + "…"
+		}
+		i++
+	}
+	return s
+}
+
+// humanBytes formats a byte count as e.g. "1.2 MB".
+func humanBytes(n int) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d bytes", n)
+	}
+}
+
 // wrapText word-wraps s to width, used by renderDiffLines for long diff lines.
 func wrapText(s string, width int) string {
 	if width <= 10 {
@@ -1483,6 +1562,18 @@ func (m Model) tryRenderUserdataAttr(attr tfplan.Attribute, indent string, maxWi
 // complexity for what's a cosmetic nicety).
 func (m Model) renderLeafRow(indent string, attr tfplan.Attribute, keyed bool, maxWidth int) string {
 	prefix := actionPrefixSymbol(attr.Action)
+	// State mode cuts huge single values (rendered manifests, bundled
+	// certificates...) to a preview: word-wrapping a megabyte string into
+	// thousands of rows dominated building the tree, and nobody reads
+	// them in a terminal anyway.
+	if m.stateMode {
+		if s, ok := attr.New.(string); ok && len(s) > stateLongValueBytes && !attr.Sensitive {
+			attr.New = previewRunes(s, stateLongValuePreview)
+			note := indent + strings.Repeat(" ", utf8.RuneCountInString(prefix)+1) +
+				fastMuted.Render(fmt.Sprintf("(%s value, cut short here; Y copies the whole resource as JSON)", humanBytes(len(s))))
+			return m.renderLeafRow(indent, attr, keyed, maxWidth) + "\n" + note
+		}
+	}
 	rowPrefix := indent + prefix + " "
 	kv := renderKeyValue(attr, keyed)
 	if m.stateMode {
@@ -1509,8 +1600,12 @@ func (m Model) renderLeafRow(indent string, attr tfplan.Attribute, keyed bool, m
 		return full
 	}
 
-	wrapped := wordwrap.String(plainValue, available)
-	subLines := strings.Split(wrapped, "\n")
+	var subLines []string
+	if m.stateMode {
+		subLines = wrapPlain(plainValue, available)
+	} else {
+		subLines = strings.Split(wordwrap.String(plainValue, available), "\n")
+	}
 	if len(subLines) <= 1 {
 		return full
 	}

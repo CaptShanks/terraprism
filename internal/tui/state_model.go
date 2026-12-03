@@ -60,6 +60,9 @@ type StateModel struct {
 	// logLines accumulates every state command run this session and its
 	// output, shown in the output pane ('o').
 	logLines []string
+
+	// showHelp is true while the full key reference ('?') is open.
+	showHelp bool
 }
 
 // NewStateModel creates the state explorer. args are the user's extra
@@ -68,7 +71,7 @@ type StateModel struct {
 // way `terraform state list <address>` does. Nothing runs until Init.
 func NewStateModel(tfCmd runner.TFCommand, args []string, version string) StateModel {
 	shared := &stateShared{marks: make(map[string]bool)}
-	return StateModel{
+	m := StateModel{
 		view:    newStateViewModel(version, shared),
 		shared:  shared,
 		tfCmd:   tfCmd,
@@ -77,6 +80,11 @@ func NewStateModel(tfCmd runner.TFCommand, args []string, version string) StateM
 		addrSet: make(map[string]bool),
 		loading: true,
 	}
+	// Like `terraprism plan`: the output pane is open while the first
+	// read runs, and hides itself once the state is shown.
+	m.appendLog("$ " + m.showCmdLine())
+	m.view.outputPane.SetVisible(true)
+	return m
 }
 
 // stateLoadedMsg carries the result of one `show -json` run.
@@ -159,13 +167,19 @@ func (m StateModel) handleLoaded(msg stateLoadedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.loadErr = msg.err
 		m.shared.loadFailed = true
-		m.appendLog("$ "+m.showCmdLine(), msg.err.Error(), "")
+		m.appendLog(strings.Split(strings.TrimRight(msg.err.Error(), "\n"), "\n")...)
+		m.appendLog("")
 		m.view.treeView.Refresh()
 		return m, nil
 	}
 	m.loadErr = nil
 	m.shared.loadFailed = false
 	firstLoad := !m.shared.loaded
+	m.appendLog("")
+	if firstLoad && m.view.outputPane.Visible() {
+		m.view.outputPane.SetVisible(false)
+		m.view.reflow()
+	}
 	m.shared.loaded = true
 	m.shared.version = msg.state.TerraformVersion
 
@@ -228,6 +242,7 @@ func (m StateModel) handleOpDone(msg stateOpDoneMsg) (tea.Model, tea.Cmd) {
 
 	// Reload either way: a partial failure may still have changed state.
 	m.loading = true
+	m.appendLog("$ " + m.showCmdLine())
 	return m, tea.Batch(m.loadCmd(), m.spinner.Tick, m.flashClearCmd(msg.err != nil))
 }
 
@@ -266,6 +281,14 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	key := msg.String()
 
+	if m.showHelp {
+		m.showHelp = false // any key closes the key reference
+		if key == "ctrl+c" && !m.running {
+			return m, tea.Quit
+		}
+		return m, nil
+	}
+
 	if m.confirmOp != "" {
 		op, targets := m.confirmOp, m.confirmTargets
 		m.confirmOp, m.confirmTargets = "", nil
@@ -279,6 +302,10 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key {
+	case "?":
+		m.showHelp = true
+		return m, nil
+
 	case "q", "ctrl+c":
 		// A running state command holds the state lock; quitting would
 		// orphan it mid-write.
@@ -288,6 +315,10 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case " ":
+		if g := m.currentGroup(); g != nil {
+			m.toggleGroup(g)
+			return m, nil
+		}
 		if addr := m.currentAddress(); addr != "" {
 			if m.shared.marks[addr] {
 				delete(m.shared.marks, addr)
@@ -326,6 +357,7 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.loading = true
+		m.appendLog("$ " + m.showCmdLine())
 		return m, tea.Batch(m.loadCmd(), m.spinner.Tick)
 
 	case "y":
@@ -370,7 +402,7 @@ func (m *StateModel) markRange() {
 	}
 	var order []string
 	for _, r := range m.view.treeView.State().Rows() {
-		if r.Depth == 0 {
+		if info, ok := r.Payload.(rowInfo); ok && info.kind == rowResource {
 			order = append(order, r.ID)
 		}
 	}
@@ -436,6 +468,40 @@ func (m StateModel) askConfirm(op runner.StateOp) (tea.Model, tea.Cmd) {
 	m.confirmOp = op
 	m.confirmTargets = eligible
 	return m, nil
+}
+
+// currentGroup returns the type group whose header the cursor is on, or
+// nil.
+func (m StateModel) currentGroup() *stateGroup {
+	idx := m.view.treeView.State().SelectedIndex()
+	rows := m.view.treeView.State().Rows()
+	if idx < 0 || idx >= len(rows) {
+		return nil
+	}
+	if info, ok := rows[idx].Payload.(rowInfo); ok && info.kind == rowStateGroup {
+		return info.group
+	}
+	return nil
+}
+
+// toggleGroup selects every resource in g, or unselects them all when
+// they're all already selected.
+func (m *StateModel) toggleGroup(g *stateGroup) {
+	all := true
+	for _, a := range g.addresses {
+		if !m.shared.marks[a] {
+			all = false
+			break
+		}
+	}
+	for _, a := range g.addresses {
+		if all {
+			delete(m.shared.marks, a)
+		} else {
+			m.shared.marks[a] = true
+		}
+	}
+	m.view.treeView.Refresh()
 }
 
 // currentAddress returns the address of the resource the cursor is on
@@ -507,6 +573,9 @@ func (m StateModel) showCmdLine() string {
 
 // View renders the explorer.
 func (m StateModel) View() string {
+	if m.showHelp && m.view.ready {
+		return stateHelpScreen(m.view.width, m.view.height)
+	}
 	v := m.view
 	v.stateStatus = m.statusLine()
 	return v.View()
@@ -515,27 +584,31 @@ func (m StateModel) View() string {
 // statusLine renders the one-line status shown under the summary.
 func (m StateModel) statusLine() string {
 	width := m.view.bannerWidth()
-	fit := func(s string) string { return truncateRunes(s, width) }
+	banner := func(bg lipgloss.TerminalColor, msg string) string {
+		return lipgloss.NewStyle().
+			Background(bg).
+			Foreground(textColor).
+			Bold(true).
+			Padding(0, 2).
+			Width(width).
+			Render(truncateRunes(msg, width-4))
+	}
 
 	switch {
 	case m.confirmOp != "":
-		style := lipgloss.NewStyle().Background(destroyColor).Foreground(textColor).Bold(true).Padding(0, 1)
-		return style.Render(fit(confirmText(m.confirmOp, m.confirmTargets)))
+		return banner(destroyColor, confirmText(m.confirmOp, m.confirmTargets))
 	case m.running:
-		style := lipgloss.NewStyle().Foreground(updateColor).Bold(true)
-		return style.Render(fit(m.spinner.View() + "Running " + m.runningCmd + " (quit disabled until it finishes)"))
+		return banner(updateColor, m.spinner.View()+"Running "+m.runningCmd+" (quit disabled until it finishes)")
 	case m.loading:
-		style := lipgloss.NewStyle().Foreground(updateColor)
-		return style.Render(fit(m.spinner.View() + "Reading state: " + m.showCmdLine()))
+		return banner(updateColor, m.spinner.View()+"Running "+m.showCmdLine()+" (reading state)")
 	case m.flash != "":
-		color := createColor
+		bg := createColor
 		if m.flashErr {
-			color = destroyColor
+			bg = destroyColor
 		}
-		return lipgloss.NewStyle().Foreground(color).Render(fit(m.flash))
+		return banner(bg, m.flash)
 	case m.loadErr != nil:
-		msg := "✗ Couldn't read state: " + firstLine(m.loadErr) + " • r: retry • o: details • q: quit"
-		return lipgloss.NewStyle().Foreground(destroyColor).Render(fit(msg))
+		return banner(destroyColor, "✗ Couldn't read state: "+firstLine(m.loadErr)+" • r: retry • o: details • q: quit")
 	}
 	return ""
 }
@@ -571,7 +644,7 @@ func confirmText(op runner.StateOp, targets []string) string {
 	case runner.StateOpUntaint:
 		action = fmt.Sprintf("Untaint %s", what)
 	}
-	return action + ": " + list + " • y: confirm • any key: cancel"
+	return action + ": " + list + " — press 'y' to confirm, any other key to cancel"
 }
 
 func describeOp(tfCmd runner.TFCommand, op runner.StateOp, targets []string) string {
@@ -709,10 +782,37 @@ func stateResourceID(r tfplan.Resource) string {
 	return ""
 }
 
-// renderStateResourceLine renders a resource's row in state mode:
-// fold indicator, mark, address (module path muted), its id, and
-// tainted/deposed badges.
-func (m Model) renderStateResourceLine(r tfplan.Resource, expanded, selected bool, width int, searchQuery string) string {
+// stateRowLook is how a state resource's row is drawn, borrowed from
+// the plan view's action palette so both views read the same way:
+// data sources use the read color/symbol, a tainted resource the
+// replace ones (the next apply replaces it), a deposed object the
+// destroy ones (the next apply destroys it). An ordinary managed
+// resource has nothing pending, so it's drawn plain bold.
+type stateRowLook struct {
+	symbol, plainSymbol string
+	render              func(string) string // the address style
+	color               lipgloss.TerminalColor
+	desc                string
+}
+
+func stateLook(r tfplan.Resource) stateRowLook {
+	switch {
+	case r.DeposedKey != "":
+		return stateRowLook{destroySymbol, "-", func(x string) string { return resourceDestroyStyle.Render(x) }, destroyColor, "deposed object " + r.DeposedKey + ", will be destroyed on next apply"}
+	case r.Tainted:
+		return stateRowLook{replaceSymbol, "±", func(x string) string { return resourceReplaceStyle.Render(x) }, replaceColor, "tainted, will be replaced on next apply"}
+	case r.IsDataSource:
+		return stateRowLook{readSymbol, "≤", func(x string) string { return resourceReadStyle.Render(x) }, readColor, ""}
+	default:
+		return stateRowLook{fastMuted.Render("•"), "•", func(x string) string { return lipgloss.NewStyle().Bold(true).Foreground(textColor).Render(x) }, textColor, ""}
+	}
+}
+
+// renderStateResourceLine renders a resource's row in state mode, laid
+// out like the plan view's resource rows: fold indicator, selection
+// mark, status symbol, address in the status color, then a muted
+// description and the resource's id.
+func (m Model) renderStateResourceLine(r tfplan.Resource, g *stateGroup, depth int, expanded, selected bool, width int, searchQuery string) string {
 	indicator, plainIndicator := collapsedIndicator, "▶"
 	if expanded {
 		indicator, plainIndicator = expandedIndicator, "▼"
@@ -722,93 +822,169 @@ func (m Model) renderStateResourceLine(r tfplan.Resource, expanded, selected boo
 	if marked {
 		mark, plainMark = fastCreate.Render("●"), "●"
 	}
+	look := stateLook(r)
+	// Inside a type group the resource takes its group's color, so a
+	// group reads as one block; tainted/deposed keep their warning look.
+	if g != nil && !r.Tainted && r.DeposedKey == "" {
+		look.render, look.color = g.bold.Render, g.color
+		look.symbol = g.plain.Render(look.plainSymbol)
+	}
+	indent := strings.Repeat("  ", depth)
 
-	var badges, plainBadges string
-	if r.Tainted {
-		badges += " " + lipgloss.NewStyle().Foreground(destroyColor).Bold(true).Render("tainted")
-		plainBadges += " tainted"
+	terms := strings.Fields(strings.ToLower(searchQuery))
+	tail := ""
+	if look.desc != "" {
+		tail = " " + look.desc
 	}
-	if r.DeposedKey != "" {
-		badges += " " + lipgloss.NewStyle().Foreground(updateColor).Render("deposed "+r.DeposedKey)
-		plainBadges += " deposed " + r.DeposedKey
+	if id := truncateRunes(stateResourceID(r), 48); id != "" {
+		tail += "  " + id
 	}
-	id := truncateRunes(stateResourceID(r), 48)
-	plainID := ""
-	if id != "" {
-		plainID = "  " + id
+	// When the search matched a value rather than the address, show
+	// which one, so the row explains why it's in the results.
+	hit, hitTerms := searchHitOutsideAddress(r, terms)
+	if hit != "" {
+		tail = "  " + hit
 	}
 
 	if selected {
-		line := plainIndicator + " " + plainMark + " " + r.Address + plainBadges + plainID
+		line := indent + plainIndicator + " " + plainMark + " " + look.plainSymbol + " " + r.Address + tail
 		if pad := width - utf8.RuneCountInString(line); width > 0 && pad > 0 {
 			line += strings.Repeat(" ", pad)
 		}
-		return lipgloss.NewStyle().Background(selectedBg).Foreground(textColor).Bold(true).Render(line)
+		return lipgloss.NewStyle().Background(selectedBg).Foreground(look.color).Bold(true).Render(line)
 	}
 
-	var address string
-	if searchQuery != "" {
-		address = highlightMatch(r.Address, searchQuery)
-	} else {
-		address = styledStateAddress(r)
+	address := look.render(r.Address)
+	if len(terms) > 0 {
+		address = highlightTerms(r.Address, terms, look.render)
 	}
-	line := indicator + " " + mark + " " + address + badges
-	if id != "" {
-		line += fastMuted.Render(plainID)
+	line := indent + indicator + " " + mark + " " + look.symbol + " " + address
+	if hit != "" {
+		return line + highlightTerms(tail, hitTerms, fastMuted.Render)
 	}
-	return line
+	return line + fastMuted.Render(tail)
 }
 
-// styledStateAddress mutes the module path and colors the rest of the
-// address by provider family, so resources of the same kind group
-// visually and the module nesting doesn't drown out the resource name.
-func styledStateAddress(r tfplan.Resource) string {
-	addr := r.Address
-	prefix := ""
-	if r.ModuleAddress != "" && strings.HasPrefix(addr, r.ModuleAddress+".") {
-		prefix = r.ModuleAddress + "."
-		addr = addr[len(prefix):]
+// searchHitOutsideAddress returns "<attr>: <snippet>" for the first
+// searchable attribute value holding a query term the address doesn't,
+// plus the terms found in it -- or "" when the address explains the
+// match on its own.
+func searchHitOutsideAddress(r tfplan.Resource, terms []string) (string, []string) {
+	if len(terms) == 0 {
+		return "", nil
 	}
-	var style lipgloss.Style
-	t := r.Type
-	switch {
-	case r.IsDataSource:
-		style = lipgloss.NewStyle().Foreground(readColor)
-	case strings.HasPrefix(t, "aws_"):
-		style = lipgloss.NewStyle().Foreground(headerColor)
-	case strings.HasPrefix(t, "google_"):
-		style = lipgloss.NewStyle().Foreground(createColor)
-	case strings.HasPrefix(t, "azurerm_"), strings.HasPrefix(t, "azuread_"):
-		style = lipgloss.NewStyle().Foreground(replaceColor)
-	case strings.HasPrefix(t, "kubernetes_"), strings.HasPrefix(t, "helm_"):
-		style = lipgloss.NewStyle().Foreground(updateColor)
-	default:
-		style = lipgloss.NewStyle().Foreground(textColor)
+	addr := strings.ToLower(r.Address)
+	var missing []string
+	for _, t := range terms {
+		if !strings.Contains(addr, t) {
+			missing = append(missing, t)
+		}
 	}
-	return fastMuted.Render(prefix) + style.Render(addr)
+	if len(missing) == 0 {
+		return "", nil
+	}
+	for _, a := range r.Attributes {
+		if !stateSearchAttrs[a.Name] || a.Sensitive {
+			continue
+		}
+		v, ok := a.New.(string)
+		if !ok {
+			continue
+		}
+		lv := strings.ToLower(v)
+		var found []string
+		for _, t := range missing {
+			if strings.Contains(lv, t) {
+				found = append(found, t)
+			}
+		}
+		if len(found) == 0 {
+			continue
+		}
+		return a.Name + ": " + snippetAround(v, strings.Index(lv, found[0]), 56), found
+	}
+	return "", nil
 }
 
-// viewStateHeader renders the state-mode title, summary, and status line.
+// snippetAround returns at most width runes of s around byte offset at,
+// with "…" marking cut ends.
+func snippetAround(s string, at, width int) string {
+	r := []rune(s)
+	if len(r) <= width {
+		return s
+	}
+	pos := utf8.RuneCountInString(s[:at])
+	start := pos - width/3
+	if start < 0 {
+		start = 0
+	}
+	end := start + width
+	if end > len(r) {
+		end, start = len(r), len(r)-width
+	}
+	out := string(r[start:end])
+	if start > 0 {
+		out = "…" + out
+	}
+	if end < len(r) {
+		out += "…"
+	}
+	return out
+}
+
+// highlightTerms renders text with every case-insensitive occurrence of
+// each term in matchStyle, and the rest through base.
+func highlightTerms(text string, terms []string, base func(string) string) string {
+	lower := strings.ToLower(text)
+	if len(lower) != len(text) { // lower-casing changed byte offsets
+		return base(text)
+	}
+	hit := make([]bool, len(text))
+	for _, t := range terms {
+		if t == "" {
+			continue
+		}
+		for from := 0; ; {
+			i := strings.Index(lower[from:], t)
+			if i < 0 {
+				break
+			}
+			for j := from + i; j < from+i+len(t); j++ {
+				hit[j] = true
+			}
+			from += i + len(t)
+		}
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		j := i
+		for j < len(text) && hit[j] == hit[i] {
+			j++
+		}
+		if hit[i] {
+			b.WriteString(matchStyle.Render(text[i:j]))
+		} else {
+			b.WriteString(base(text[i:j]))
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// viewStateHeader renders the state-mode title, summary, and status
+// banner, matching the plan view's header: the summary uses the plan's
+// "N to add, N to change" style, and the banner the plan/apply banners.
+// The banner line is always reserved, so the layout never jumps.
 func (m Model) viewStateHeader() string {
 	var b strings.Builder
 	b.WriteString(headerStyle.Render("🔺 Terra-Prism - State Explorer"))
 	b.WriteString("\n")
 
-	num := func(n int, c lipgloss.Color) string {
-		return lipgloss.NewStyle().Foreground(c).Bold(true).Render(fmt.Sprintf("%d", n))
-	}
-	// The summary's usual bottom margin is replaced by the status line,
-	// keeping the header the same height as the plan view's.
-	summaryLine := summaryStyle.UnsetMarginBottom()
-	if m.stateShared == nil || !m.stateShared.loaded {
-		b.WriteString(summaryLine.Render(fastMuted.Render("  reading state…")))
-		b.WriteString("\n")
-		b.WriteString(m.stateStatus)
-		b.WriteString("\n\n")
-		return b.String()
+	num := func(n int, c lipgloss.TerminalColor) string {
+		return lipgloss.NewStyle().Foreground(c).Render(fmt.Sprintf("%d", n))
 	}
 	st := tfplan.State{Resources: m.plan.Resources}
-	parts := []string{num(len(st.Resources), headerColor) + " resources"}
+	parts := []string{num(len(st.Resources), textColor) + " resources"}
 	if n := st.DataSourceCount(); n > 0 {
 		parts = append(parts, num(n, readColor)+" data sources")
 	}
@@ -816,47 +992,130 @@ func (m Model) viewStateHeader() string {
 		parts = append(parts, num(n, textColor)+" modules")
 	}
 	if n := st.TaintedCount(); n > 0 {
-		parts = append(parts, num(n, destroyColor)+" tainted")
+		parts = append(parts, num(n, replaceColor)+" tainted")
 	}
 	if m.stateShared != nil {
 		if n := len(m.stateShared.marks); n > 0 {
-			parts = append(parts, num(n, createColor)+" marked")
+			parts = append(parts, num(n, createColor)+" selected")
 		}
 	}
-	summary := "  " + strings.Join(parts, fastMuted.Render(" · "))
+	summary := "  " + strings.Join(parts, ", ")
 	if m.stateShared != nil && m.stateShared.version != "" {
 		summary += fastMuted.Render("   (written by v" + m.stateShared.version + ")")
 	}
-	b.WriteString(summaryLine.Render(summary))
+	b.WriteString(summaryStyle.Render(summary))
 	b.WriteString("\n")
 	b.WriteString(m.stateStatus)
 	b.WriteString("\n\n")
 	return b.String()
 }
 
-// viewStateHelpFooter returns the state-mode key help, picking the
-// longest variant that fits.
-func (m Model) viewStateHelpFooter(maxWidth int, sensitiveHint string) string {
-	outputHint := ""
-	if m.planOutput != "" {
-		outputHint = " • o: output"
+// viewStateHelpFooter returns the state-mode key help: the most-used
+// keys spelled out in plain words, dropping the least important ones
+// (rather than abbreviating) when the terminal is narrow. The full
+// reference, navigation keys included, is one '?' away.
+func (m Model) viewStateHelpFooter(maxWidth int, _ string) string {
+	selected := 0
+	if m.stateShared != nil {
+		selected = len(m.stateShared.marks)
 	}
-	markHint := ""
-	if m.stateShared != nil && len(m.stateShared.marks) > 0 {
-		markHint = fmt.Sprintf("%d marked (Esc: clear) • ", len(m.stateShared.marks))
+	prefix := ""
+	if selected > 0 {
+		prefix = fmt.Sprintf("%d selected (esc: clear) • ", selected)
 	}
-	options := []string{
-		markHint + "j/k: nav • l/h: fold • /: search (addresses, ids) • space/Ctrl+Space: mark/range • D: state rm • T/U: taint/untaint • y/Y: copy address/JSON • r: reload • s: sort • " + sensitiveHint + outputHint + " • q: quit",
-		markHint + "j/k nav • l/h fold • / search • space mark • D rm • T/U taint • y/Y copy • r reload • s sort • x secrets" + outputHint + " • q",
-		markHint + "j/k • l/h • / • space mark • D rm • T/U taint • y copy • q",
-		"j/k • / • space • D/T/U • q",
+
+	// In priority order; each tier drops entries from the end of the
+	// previous one, but no entry is ever shortened into jargon.
+	tiers := [][]string{
+		{"space: select", "ctrl+space: select range", "D: remove from state", "T: taint (replace on next apply)", "U: untaint", "y: copy address", "Y: copy as JSON", "/: search", "r: reload", "?: all keys", "q: quit"},
+		{"space: select", "D: remove from state", "T: taint", "U: untaint", "y: copy address", "/: search", "?: all keys", "q: quit"},
+		{"space: select", "D: remove from state", "T: taint", "U: untaint", "?: all keys", "q: quit"},
+		{"space: select", "D: remove", "T: taint", "U: untaint", "?: all keys"},
+		{"?: all keys", "q: quit"},
 	}
-	for _, o := range options {
-		if lipgloss.Width(o) <= maxWidth {
-			return o
+	for _, t := range tiers {
+		if line := prefix + strings.Join(t, " • "); lipgloss.Width(line) <= maxWidth {
+			return line
 		}
 	}
-	return options[len(options)-1]
+	return "?: all keys"
+}
+
+// stateHelpEntry is one row of the '?' key reference.
+type stateHelpEntry struct {
+	keys, does string
+	warn       bool // the action changes state: drawn in the destroy color
+}
+
+// stateHelpSections is the '?' key reference, grouped by task.
+var stateHelpSections = []struct {
+	title   string
+	entries []stateHelpEntry
+}{
+	{"Move around", []stateHelpEntry{
+		{keys: "↑ ↓  or  j k", does: "move up / down one row"},
+		{keys: "d u", does: "move half a page down / up"},
+		{keys: "gg  G", does: "jump to the top / bottom"},
+		{keys: "→ l   ← h", does: "expand / collapse the row under the cursor"},
+		{keys: "enter", does: "toggle expand / collapse"},
+		{keys: "e  c", does: "expand / collapse everything under the cursor"},
+		{keys: "E  C", does: "expand / collapse every resource"},
+		{keys: "H  L", does: "scroll long lines left / right"},
+	}},
+	{"Find", []stateHelpEntry{
+		{keys: "/", does: "search addresses and ids (id, arn, name, ...); enter to apply"},
+		{keys: "n  N", does: "next / previous match"},
+		{keys: "s", does: "change the sort order"},
+	}},
+	{"Select resources", []stateHelpEntry{
+		{keys: "space", does: "select / unselect the resource under the cursor (on a group header: the whole group)"},
+		{keys: "ctrl+space", does: "select every resource from the last selected one to the cursor"},
+		{keys: "esc", does: "clear the selection (or the search)"},
+	}},
+	{"Change state  (acts on the selection, or the resource under the cursor; asks to confirm first)", []stateHelpEntry{
+		{keys: "D", does: "remove from state (state rm): terraform forgets it; the real infrastructure is NOT destroyed", warn: true},
+		{keys: "T", does: "taint: the next apply destroys and re-creates it", warn: true},
+		{keys: "U", does: "untaint: undo a taint, so the next apply leaves it alone", warn: true},
+	}},
+	{"Other", []stateHelpEntry{
+		{keys: "y", does: "copy the address(es) to the clipboard"},
+		{keys: "Y", does: "copy the resource's attributes as JSON (secrets stay redacted unless shown)"},
+		{keys: "x", does: "show / hide sensitive values"},
+		{keys: "r", does: "reload the state"},
+		{keys: "o", does: "show / hide the log of commands run and their output"},
+		{keys: "?", does: "show this key reference"},
+		{keys: "q", does: "quit"},
+	}},
+}
+
+// stateHelpScreen renders the '?' key reference, exactly height lines
+// tall so it replaces the explorer without the screen jumping.
+func stateHelpScreen(width, height int) string {
+	const keyCol = 14
+	titleStyle := lipgloss.NewStyle().Foreground(headerColor).Bold(true)
+	sectionStyle := lipgloss.NewStyle().Foreground(textColor).Bold(true)
+	keyStyle := lipgloss.NewStyle().Foreground(createColor).Bold(true)
+	warnStyle := lipgloss.NewStyle().Foreground(destroyColor)
+	descWidth := width - 4 - keyCol - 2
+
+	lines := []string{"", "  " + titleStyle.Render("State explorer keys") + fastMuted.Render("   (press any key to close)")}
+	for _, sec := range stateHelpSections {
+		lines = append(lines, "", "  "+sectionStyle.Render(truncateRunes(sec.title, width-4)))
+		for _, e := range sec.entries {
+			does := truncateRunes(e.does, descWidth)
+			if e.warn {
+				does = warnStyle.Render(does)
+			}
+			lines = append(lines, "    "+keyStyle.Render(fmt.Sprintf("%-*s", keyCol, e.keys))+"  "+does)
+		}
+	}
+	if len(lines) > height {
+		lines = append(lines[:height-1], "  "+fastMuted.Render(truncateRunes("… make the terminal taller to see every key", width-4)))
+	}
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // stateSortOrderLabel is sortOrderLabel for state mode.

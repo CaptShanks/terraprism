@@ -41,6 +41,21 @@ type Searchable interface {
 	SearchText() string
 }
 
+// Grouping is implemented by a Payload whose Depth == 0 node only groups
+// the items under it (e.g. resources grouped by type). Search then
+// matches the group's children instead of the group itself, keeps a
+// group while any child matches (showing only those, and expanding the
+// group so they're visible), and n/N plus the match count step through
+// the grouped items rather than the group headers.
+type Grouping interface {
+	GroupsChildren() bool
+}
+
+func isGroup(n any) bool {
+	g, ok := n.(Grouping)
+	return ok && g.GroupsChildren()
+}
+
 // TreeView is a tea.Model wrapping a State with viewport composition and
 // fuzzy search over top-level rows — the generic navigation/rendering/
 // search layer a host application builds its own domain-specific tree on
@@ -75,6 +90,10 @@ type TreeView struct {
 	searchInput textinput.Model
 	searchQuery string
 	pendingG    bool
+
+	// matcher decides whether one search term matches a row's search
+	// text; nil means FuzzyMatch.
+	matcher func(text, term string) bool
 }
 
 var _ tea.Model = TreeView{}
@@ -94,6 +113,15 @@ func NewTreeView(renderer RowRenderer) *TreeView {
 		searchInput: ti,
 	}
 }
+
+// SetMatcher replaces how a search term is matched against a row's
+// SearchText (FuzzyMatch by default). Every whitespace-separated term of
+// the query must match for a row to be shown. text and term arrive
+// lower-cased.
+func (t *TreeView) SetMatcher(match func(text, term string) bool) { t.matcher = match }
+
+// SetSearchPlaceholder sets the hint shown in the empty search box.
+func (t *TreeView) SetSearchPlaceholder(s string) { t.searchInput.Placeholder = s }
 
 // State returns the underlying navigation state, for host-specific key
 // bindings that need direct tree-shape control (e.g. a diff-context key
@@ -296,7 +324,7 @@ func (t TreeView) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		t.searchInput, cmd = t.searchInput.Update(msg)
 		t.searchQuery = t.searchInput.Value()
 		t.applySearchFilter()
-		t.nav.MoveToTop()
+		t.selectFirstItem()
 		t.sync()
 		return t, cmd
 	}
@@ -312,24 +340,78 @@ func (t *TreeView) applySearchFilter() {
 		return
 	}
 	terms := strings.Fields(strings.ToLower(t.searchQuery))
-	filtered := make([]Node, 0, len(t.allRoots))
-	for _, root := range t.allRoots {
-		text := ""
-		if s, ok := root.Payload.(Searchable); ok {
-			text = strings.ToLower(s.SearchText())
+	match := t.matcher
+	if match == nil {
+		match = FuzzyMatch
+	}
+	matches := func(n Node) bool {
+		s, ok := n.Payload.(Searchable)
+		if !ok {
+			return false
 		}
-		allMatch := true
+		text := strings.ToLower(s.SearchText())
 		for _, term := range terms {
-			if !FuzzyMatch(text, term) {
-				allMatch = false
-				break
+			if !match(text, term) {
+				return false
 			}
 		}
-		if allMatch {
-			filtered = append(filtered, root)
+		return true
+	}
+	filtered := make([]Node, 0, len(t.allRoots))
+	var openGroups []string
+	for _, root := range t.allRoots {
+		if !isGroup(root.Payload) {
+			if matches(root) {
+				filtered = append(filtered, root)
+			}
+			continue
+		}
+		var kept []Node
+		for _, c := range root.Children {
+			if matches(c) {
+				kept = append(kept, c)
+			}
+		}
+		if len(kept) > 0 {
+			g := root
+			g.Children = kept
+			filtered = append(filtered, g)
+			if t.nav.IsCollapsed(g.ID) {
+				openGroups = append(openGroups, g.ID)
+			}
 		}
 	}
+	t.nav.SetCollapsedMany(openGroups, false)
 	t.nav.SetTree(filtered)
+}
+
+// itemRows returns the indexes of the rows that are items -- what search
+// matches and n/N steps between: Depth == 0 rows, except that a group's
+// items are its direct children instead of the group row itself.
+func itemRows(rows []Row) []int {
+	var items []int
+	inGroup := false
+	for i, row := range rows {
+		switch {
+		case row.Depth == 0:
+			inGroup = isGroup(row.Payload)
+			if !inGroup {
+				items = append(items, i)
+			}
+		case row.Depth == 1 && inGroup:
+			items = append(items, i)
+		}
+	}
+	return items
+}
+
+// selectFirstItem puts the cursor on the first item row (the first
+// match, while searching), skipping a leading group header.
+func (t *TreeView) selectFirstItem() {
+	t.nav.MoveToTop()
+	if items := itemRows(t.nav.Rows()); len(items) > 0 {
+		t.nav.SelectIndex(items[0])
+	}
 }
 
 // selectAdjacentRoot moves the selection to the next (dir=+1) or previous
@@ -337,13 +419,7 @@ func (t *TreeView) applySearchFilter() {
 // match cycling (n/N) and, indirectly, whenever a caller wants to step
 // between top-level items regardless of what's currently expanded.
 func (t *TreeView) selectAdjacentRoot(dir int) {
-	rows := t.nav.Rows()
-	var roots []int
-	for i, row := range rows {
-		if row.Depth == 0 {
-			roots = append(roots, i)
-		}
-	}
+	roots := itemRows(t.nav.Rows())
 	if len(roots) == 0 {
 		return
 	}
@@ -395,10 +471,7 @@ func (t *TreeView) collapseCurrent() {
 // Depth==0 row is, by construction, a match).
 func (t TreeView) matchStatus() (current, total int) {
 	sel := t.nav.SelectedIndex()
-	for i, row := range t.nav.Rows() {
-		if row.Depth != 0 {
-			continue
-		}
+	for _, i := range itemRows(t.nav.Rows()) {
 		if i <= sel {
 			current = total
 		}
