@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/aymanbagabas/go-osc52/v2"
@@ -186,6 +188,33 @@ func (m StateModel) delegate(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// filterStateResources keeps the resources `terraform state list` would
+// list for the same arguments: those under any address filter, and,
+// with -id=<id>, only those whose id attribute equals it.
+func filterStateResources(resources []tfplan.Resource, sa runner.StateArgs) []tfplan.Resource {
+	id := sa.IDFilter()
+	if len(sa.Filters) == 0 && id == "" {
+		return resources
+	}
+	var kept []tfplan.Resource
+	for _, r := range resources {
+		if id != "" && stateResourceID(r) != id {
+			continue
+		}
+		if len(sa.Filters) == 0 {
+			kept = append(kept, r)
+			continue
+		}
+		for _, f := range sa.Filters {
+			if tfplan.MatchesAddressFilter(r.Address, f) {
+				kept = append(kept, r)
+				break
+			}
+		}
+	}
+	return kept
+}
+
 func (m StateModel) handleLoaded(msg stateLoadedMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
 	if msg.err != nil {
@@ -207,19 +236,7 @@ func (m StateModel) handleLoaded(msg stateLoadedMsg) (tea.Model, tea.Cmd) {
 	m.shared.loaded = true
 	m.shared.version = msg.state.TerraformVersion
 
-	resources := msg.state.Resources
-	if len(m.args.Filters) > 0 {
-		var kept []tfplan.Resource
-		for _, r := range resources {
-			for _, f := range m.args.Filters {
-				if tfplan.MatchesAddressFilter(r.Address, f) {
-					kept = append(kept, r)
-					break
-				}
-			}
-		}
-		resources = kept
-	}
+	resources := filterStateResources(msg.state.Resources, m.args)
 
 	m.addrSet = make(map[string]bool, len(resources))
 	for _, r := range resources {
@@ -834,7 +851,10 @@ func renderStateKeyValue(attr tfplan.Attribute, keyed bool) string {
 	if attr.Sensitive {
 		value = fastSensitive.Render("(sensitive value)")
 	} else {
-		value = stateValueStyle(attr.New).Render(renderScalarText(attr.New))
+		// attributeValue turns an empty map/list (Kind set, New nil, no
+		// Children) back into {} / [], so it doesn't read as null.
+		v := attributeValue(attr, false)
+		value = stateValueStyle(v).Render(renderScalarText(v))
 	}
 	if !keyed {
 		return value
@@ -909,7 +929,7 @@ func (m Model) renderStateResourceLine(r tfplan.Resource, g *stateGroup, depth i
 	if look.desc != "" {
 		tail = " " + look.desc
 	}
-	if id := truncateRunes(stateResourceID(r), 48); id != "" {
+	if id := truncateRunes(escapeControlChars(stateResourceID(r)), 48); id != "" {
 		tail += "  " + id
 	}
 	// When the search matched a value rather than the address, show
@@ -918,6 +938,9 @@ func (m Model) renderStateResourceLine(r tfplan.Resource, g *stateGroup, depth i
 	if hit != "" {
 		tail = "  " + hit
 	}
+	// The row is declared one line tall: a newline or terminal escape in
+	// an id or matched value would break the layout, so show it escaped.
+	tail = escapeControlChars(tail)
 
 	if selected {
 		line := indent + plainIndicator + " " + plainMark + " " + look.plainSymbol + " " + r.Address + tail
@@ -936,6 +959,25 @@ func (m Model) renderStateResourceLine(r tfplan.Resource, g *stateGroup, depth i
 		return line + highlightTerms(tail, hitTerms, fastMuted.Render)
 	}
 	return line + fastMuted.Render(tail)
+}
+
+// escapeControlChars replaces control characters (newlines, tabs, ESC,
+// ...) with their Go escape sequences, e.g. "\n" or "\x1b", leaving
+// everything else as is.
+func escapeControlChars(s string) string {
+	if strings.IndexFunc(s, unicode.IsControl) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // searchHitOutsideAddress returns "<attr>: <snippet>" for the first

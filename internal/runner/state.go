@@ -47,6 +47,19 @@ func (sa StateArgs) StatePath() string {
 	return ""
 }
 
+// IDFilter returns the value of a -id=<id> flag, or "" when none was
+// given. `terraform state list -id=<id>` keeps only resources whose id
+// attribute equals it; show -json has no such flag, so the state
+// explorer applies it to the decoded resources instead.
+func (sa StateArgs) IDFilter() string {
+	for _, f := range sa.Flags {
+		if v, ok := strings.CutPrefix(f, "-id="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // mutatingFlags returns Flags minus the ones only `state list`
 // understands, so they can be passed to `state rm`/`taint`/`untaint`
 // without those commands rejecting them.

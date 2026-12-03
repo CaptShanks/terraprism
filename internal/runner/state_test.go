@@ -232,3 +232,23 @@ func TestRunStateMovesRejectsEmptyAddresses(t *testing.T) {
 		}
 	}
 }
+
+func TestStateArgsIDFilter(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"none", []string{"module.vpc", "-state=x.tfstate"}, ""},
+		{"set", []string{"-id=i-0abc", "module.vpc"}, "i-0abc"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ParseStateArgs(tt.args).IDFilter(); got != tt.want {
+				t.Errorf("IDFilter() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

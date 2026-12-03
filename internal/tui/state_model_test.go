@@ -967,3 +967,52 @@ func TestStateMoveRejectsBadDestinationsAndKeepsPromptOpen(t *testing.T) {
 		t.Error("a module destination without module. should be rejected")
 	}
 }
+
+// reviewStateJSON holds an id with a newline and terminal escape, plus
+// empty and null containers, which the row/leaf renderers must not
+// mistake for each other or let break the one-line row layout.
+const reviewStateJSON = `{"format_version":"1.0","terraform_version":"1.9.5","values":{"root_module":{"resources":[
+{"address":"aws_instance.web","mode":"managed","type":"aws_instance","name":"web","provider_name":"p","schema_version":1,
+ "values":{"id":"i-0abc\nline2\u001b[31mred","tags":{},"ports":[],"note":null},"sensitive_values":{}},
+{"address":"aws_instance.other","mode":"managed","type":"aws_instance","name":"other","provider_name":"p","schema_version":1,
+ "values":{"id":"i-zzz"},"sensitive_values":{}}
+]}}}`
+
+func TestStateExplorerIDFlagShowsOnlyResourceWithThatID(t *testing.T) {
+	m, _ := newLoadedStateModel(t, []string{"-id=i-zzz"}, reviewStateJSON)
+	var resources []string
+	for _, r := range m.view.treeView.State().Rows() {
+		if r.ID == "aws_instance.web" || r.ID == "aws_instance.other" {
+			resources = append(resources, r.ID)
+		}
+	}
+	if len(resources) != 1 || resources[0] != "aws_instance.other" {
+		t.Fatalf("resource rows with -id=i-zzz = %v, want only aws_instance.other", resources)
+	}
+}
+
+func TestStateExplorerEmptyMapAndListDoNotRenderAsNull(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, reviewStateJSON)
+	m, _ = pressStateKey(t, m, "E")
+	out := stripANSI(m.View())
+	for _, want := range []string{"tags = {}", "ports = []", "note = null"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expanded state view missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestStateExplorerResourceIDWithNewlineStaysOnOneRow(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, reviewStateJSON)
+	out := m.View()
+	if strings.Contains(out, "\x1b[31mred") {
+		t.Fatalf("raw terminal escape from the resource id reached the screen")
+	}
+	plain := stripANSI(out)
+	if !strings.Contains(plain, `i-0abc\nline2\x1b[31mred`) {
+		t.Fatalf("resource row should show the id with control characters escaped:\n%s", plain)
+	}
+	if n := len(strings.Split(out, "\n")); n != 40 {
+		t.Fatalf("view is %d lines, want exactly the 40-line terminal", n)
+	}
+}
