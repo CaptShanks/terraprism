@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/CaptShanks/terraprism/internal/foldtree"
+	"github.com/CaptShanks/terraprism/internal/tfplan"
 )
 
 // stateGroup is one resource-type group in the state explorer.
@@ -119,4 +120,70 @@ func (m Model) renderStateGroupLine(g *stateGroup, expanded, selected bool, widt
 		return lipgloss.NewStyle().Background(selectedBg).Foreground(g.color).Bold(true).Render(line)
 	}
 	return indicator + " " + g.bold.Render(g.key) + fastMuted.Render(count)
+}
+
+// stateFilterOptions are what `f` can narrow the state explorer to. They
+// reuse tfplan.Action values as keys -- the same ones that pick each
+// row's look (see stateLook) -- so the plan view's filter picker and
+// filtering work unchanged.
+var stateFilterOptions = []tfplan.Action{
+	tfplan.ActionNoOp,    // managed resource, nothing pending
+	tfplan.ActionRead,    // data source
+	tfplan.ActionReplace, // tainted
+	tfplan.ActionDelete,  // deposed
+}
+
+// stateFilterKey is the stateFilterOptions entry r falls under.
+func stateFilterKey(r tfplan.Resource) tfplan.Action {
+	switch {
+	case r.DeposedKey != "":
+		return tfplan.ActionDelete
+	case r.Tainted:
+		return tfplan.ActionReplace
+	case r.IsDataSource:
+		return tfplan.ActionRead
+	default:
+		return tfplan.ActionNoOp
+	}
+}
+
+func stateFilterLabel(a tfplan.Action) string {
+	switch a {
+	case tfplan.ActionNoOp:
+		return "managed resources"
+	case tfplan.ActionRead:
+		return "data sources"
+	case tfplan.ActionReplace:
+		return "tainted (replaced on next apply)"
+	case tfplan.ActionDelete:
+		return "deposed (destroyed on next apply)"
+	}
+	return string(a)
+}
+
+func newStateFilterPicker() foldtree.Picker[tfplan.Action] {
+	p := foldtree.NewPicker(stateFilterOptions, func(a tfplan.Action) string {
+		switch a {
+		case tfplan.ActionNoOp:
+			return lipgloss.NewStyle().Bold(true).Foreground(textColor).Render(stateFilterLabel(a))
+		default:
+			return GetResourceStyle(string(a)).Render(stateFilterLabel(a))
+		}
+	})
+	p.Multi = true
+	return *p
+}
+
+// jumpGroup moves the cursor to the next (dir=+1) or previous (dir=-1)
+// type group header, staying put at either end.
+func (m *Model) jumpGroup(dir int) {
+	nav := m.treeView.State()
+	rows := nav.Rows()
+	for i := nav.SelectedIndex() + dir; i >= 0 && i < len(rows); i += dir {
+		if info, ok := rows[i].Payload.(rowInfo); ok && info.kind == rowStateGroup {
+			nav.SelectIndex(i)
+			m.treeView.Refresh()
+			return
+		}
+	}
 }

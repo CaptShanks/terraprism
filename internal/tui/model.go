@@ -161,7 +161,11 @@ func (m *Model) filteredResources() []int {
 	}
 	var indices []int
 	for i, r := range m.plan.Resources {
-		if m.filterPicker.Selected[r.Action] {
+		key := r.Action
+		if m.stateMode {
+			key = stateFilterKey(r)
+		}
+		if m.filterPicker.Selected[key] {
 			indices = append(indices, i)
 		}
 	}
@@ -270,7 +274,7 @@ func newStateViewModel(version string, shared *stateShared) Model {
 		plan:            &tfplan.Plan{},
 		defaultsApplied: make(map[string]bool),
 		diffContext:     defaultDiffContext,
-		filterPicker:    newFilterPicker(),
+		filterPicker:    newStateFilterPicker(),
 		sortPicker:      *sortPicker,
 		currentVersion:  version,
 		spinner:         spinner.New(spinner.WithSpinner(spinner.Dot)),
@@ -437,6 +441,7 @@ func (m Model) chromeHeight() (header, footer int) {
 	if m.stateMode {
 		header = 7 // + the always-reserved status banner line
 	}
+	header += m.statusChromeLines()
 	footer = 3 // blank line (help's top margin) + help text + appStyle's bottom padding
 	if m.updateAvailable != "" {
 		footer = 4 // +1 for update nudge line
@@ -504,6 +509,29 @@ func (m Model) treeContentHeight() int {
 
 // Update handles messages
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	before := m.statusChromeLines()
+	nm, cmd := m.update(msg)
+	// A search bar, filter/sort status or banner appearing or going away
+	// changes how much room the tree has; without a reflow the screen
+	// grew past the terminal and pushed the title off the top.
+	if mm, ok := nm.(Model); ok && mm.ready && mm.statusChromeLines() != before {
+		mm.reflow()
+		return mm, cmd
+	}
+	return nm, cmd
+}
+
+// statusChromeLines is how many lines the optional status rows between
+// the header and the tree take right now (search bar, filter and sort
+// status, plan/apply banners), each counted from what View renders.
+func (m Model) statusChromeLines() int {
+	if !m.ready {
+		return 0
+	}
+	return strings.Count(m.viewFilterStatus()+m.viewSortStatus()+m.treeView.ViewSearchBar(nil)+m.viewConfirmationPrompt(), "\n")
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case UpdateAvailableMsg:
 		m.updateAvailable = msg.Version
@@ -706,9 +734,7 @@ func handleKeyToggleOutput(m Model) (Model, tea.Cmd, bool) {
 }
 
 func handleKeyFilter(m Model) (Model, tea.Cmd, bool) {
-	// The status filter is meaningless in state mode: every resource is
-	// unchanged. Narrowing is done with '/' search instead.
-	if m.planning || m.stateMode {
+	if m.planning {
 		return m, nil, true
 	}
 	m.filtering = true
@@ -1826,7 +1852,11 @@ func filterActionLabel(action tfplan.Action) string {
 // viewFilterPicker renders the filter picker overlay (returns full view, caller returns early).
 func (m Model) viewFilterPicker() string {
 	var b strings.Builder
-	b.WriteString(searchStyle.Render("Filter by status (Space: toggle, a: all, c: clear, Enter: apply, Esc: clear all and close)"))
+	title := "Filter by status (Space: toggle, a: all, c: clear, Enter: apply, Esc: clear all and close)"
+	if m.stateMode {
+		title = "Show only (Space: toggle, a: all, c: clear, Enter: apply, Esc: clear all and close)"
+	}
+	b.WriteString(searchStyle.Render(title))
 	b.WriteString("\n\n")
 	b.WriteString(m.filterPicker.View())
 	b.WriteString("\n")
@@ -1873,10 +1903,14 @@ func (m Model) viewFilterStatus() string {
 	if len(m.filterPicker.Selected) == 0 {
 		return ""
 	}
+	options, label := filterableActions, filterActionLabel
+	if m.stateMode {
+		options, label = stateFilterOptions, stateFilterLabel
+	}
 	var labels []string
-	for _, action := range filterableActions {
+	for _, action := range options {
 		if m.filterPicker.Selected[action] {
-			labels = append(labels, filterActionLabel(action))
+			labels = append(labels, label(action))
 		}
 	}
 	return searchStyle.Render(fmt.Sprintf("Filter: %s (%d active) • f: change • Esc: clear all", strings.Join(labels, ", "), len(labels))) + "\n\n"
@@ -1888,7 +1922,11 @@ func (m Model) viewSortStatus() string {
 	if order == SortDefault || order == "" {
 		return ""
 	}
-	return searchStyle.Render(fmt.Sprintf("Sort: %s • s: change", sortOrderLabel(order))) + "\n\n"
+	label := sortOrderLabel(order)
+	if m.stateMode {
+		label = stateSortOrderLabel(order)
+	}
+	return searchStyle.Render(fmt.Sprintf("Sort: %s • s: change", label)) + "\n\n"
 }
 
 // bannerWidth returns the width available for a status banner's text,

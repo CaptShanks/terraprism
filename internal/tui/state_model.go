@@ -61,8 +61,10 @@ type StateModel struct {
 	// output, shown in the output pane ('o').
 	logLines []string
 
-	// showHelp is true while the full key reference ('?') is open.
-	showHelp bool
+	// showHelp is true while the full key reference ('?') is open;
+	// helpOffset is how far it's scrolled.
+	showHelp   bool
+	helpOffset int
 }
 
 // NewStateModel creates the state explorer. args are the user's extra
@@ -282,9 +284,22 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
 	if m.showHelp {
-		m.showHelp = false // any key closes the key reference
-		if key == "ctrl+c" && !m.running {
-			return m, tea.Quit
+		switch key {
+		case "j", "down":
+			m.helpOffset++
+		case "k", "up":
+			m.helpOffset--
+		case "d", "pgdown", "ctrl+d":
+			m.helpOffset += m.view.height / 2
+		case "u", "pgup", "ctrl+u":
+			m.helpOffset -= m.view.height / 2
+		case "ctrl+c":
+			if !m.running {
+				return m, tea.Quit
+			}
+			m.showHelp = false
+		default:
+			m.showHelp = false // any other key closes the key reference
 		}
 		return m, nil
 	}
@@ -303,7 +318,7 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch key {
 	case "?":
-		m.showHelp = true
+		m.showHelp, m.helpOffset = true, 0
 		return m, nil
 
 	case "q", "ctrl+c":
@@ -344,6 +359,13 @@ func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.delegate(msg)
+
+	case "]":
+		m.view.jumpGroup(1)
+		return m, nil
+	case "[":
+		m.view.jumpGroup(-1)
+		return m, nil
 
 	case "D":
 		return m.askConfirm(runner.StateOpRemove)
@@ -574,7 +596,7 @@ func (m StateModel) showCmdLine() string {
 // View renders the explorer.
 func (m StateModel) View() string {
 	if m.showHelp && m.view.ready {
-		return stateHelpScreen(m.view.width, m.view.height)
+		return stateHelpScreen(m.view.width, m.view.height, m.helpOffset)
 	}
 	v := m.view
 	v.stateStatus = m.statusLine()
@@ -747,10 +769,11 @@ func stateValueStyle(v any) fastStyle {
 	switch v.(type) {
 	case nil:
 		return fastMuted
-	case string:
-		return fastStateString
 	default:
-		return fastStateScalar
+		// One color for every value: color on a state row means its
+		// type group or a pending replace/destroy, so coloring values by
+		// type (numbers vs text) only muddied that.
+		return fastStateString
 	}
 }
 
@@ -1045,6 +1068,9 @@ func (m Model) viewStateHelpFooter(maxWidth int, _ string) string {
 type stateHelpEntry struct {
 	keys, does string
 	warn       bool // the action changes state: drawn in the destroy color
+	// styled, when set, replaces keys as drawn (a legend sample in its
+	// real colors); keys is still used for its width.
+	styled func() string
 }
 
 // stateHelpSections is the '?' key reference, grouped by task.
@@ -1059,23 +1085,39 @@ var stateHelpSections = []struct {
 		{keys: "→ l   ← h", does: "expand / collapse the row under the cursor"},
 		{keys: "enter", does: "toggle expand / collapse"},
 		{keys: "e  c", does: "expand / collapse everything under the cursor"},
-		{keys: "E  C", does: "expand / collapse every resource"},
+		{keys: "E  C", does: "expand / collapse everything (C folds every group)"},
 		{keys: "H  L", does: "scroll long lines left / right"},
 	}},
 	{"Find", []stateHelpEntry{
 		{keys: "/", does: "search addresses and ids (id, arn, name, ...); enter to apply"},
 		{keys: "n  N", does: "next / previous match"},
-		{keys: "s", does: "change the sort order"},
+		{keys: "[  ]", does: "jump to the previous / next resource type group"},
+		{keys: "f", does: "show only managed resources, data sources, tainted or deposed"},
+		{keys: "s", does: "change the sort order (within each group)"},
 	}},
 	{"Select resources", []stateHelpEntry{
 		{keys: "space", does: "select / unselect the resource under the cursor (on a group header: the whole group)"},
 		{keys: "ctrl+space", does: "select every resource from the last selected one to the cursor"},
-		{keys: "esc", does: "clear the selection (or the search)"},
+		{keys: "esc", does: "clear the selection, then the filter, then the search"},
 	}},
 	{"Change state  (acts on the selection, or the resource under the cursor; asks to confirm first)", []stateHelpEntry{
 		{keys: "D", does: "remove from state (state rm): terraform forgets it; the real infrastructure is NOT destroyed", warn: true},
 		{keys: "T", does: "taint: the next apply destroys and re-creates it", warn: true},
 		{keys: "U", does: "untaint: undo a taint, so the next apply leaves it alone", warn: true},
+	}},
+	{"What the colors and symbols mean", []stateHelpEntry{
+		{keys: "▼ aws_iam_role (30)", does: "a resource type group; each group has its own color, repeating, so groups read as blocks", styled: func() string {
+			return expandedIndicator + " " + lipgloss.NewStyle().Bold(true).Foreground(headerColor).Render("aws_iam_role") + fastMuted.Render(" (30)")
+		}},
+		{keys: "• address", does: "a resource terraform manages, with nothing pending", styled: func() string {
+			return lipgloss.NewStyle().Foreground(headerColor).Render("•") + " " + lipgloss.NewStyle().Bold(true).Foreground(headerColor).Render("address")
+		}},
+		{keys: "≤ address", does: "a data source: read on every plan, never changed by apply", styled: func() string {
+			return lipgloss.NewStyle().Foreground(readColor).Render("≤") + " " + lipgloss.NewStyle().Bold(true).Foreground(readColor).Render("address")
+		}},
+		{keys: "± address", does: "tainted: the next apply replaces it (in any group)", styled: func() string { return replaceSymbol + " " + resourceReplaceStyle.Render("address") }},
+		{keys: "- address", does: "deposed object: the next apply destroys it (in any group)", styled: func() string { return destroySymbol + " " + resourceDestroyStyle.Render("address") }},
+		{keys: "●", does: "selected for D / T / U / y", styled: func() string { return fastCreate.Render("●") }},
 	}},
 	{"Other", []stateHelpEntry{
 		{keys: "y", does: "copy the address(es) to the clipboard"},
@@ -1088,34 +1130,48 @@ var stateHelpSections = []struct {
 	}},
 }
 
-// stateHelpScreen renders the '?' key reference, exactly height lines
-// tall so it replaces the explorer without the screen jumping.
-func stateHelpScreen(width, height int) string {
-	const keyCol = 14
+// stateHelpScreen renders the '?' key reference, scrolled down by
+// offset lines (clamped), exactly height lines tall so it replaces the
+// explorer without the screen jumping.
+func stateHelpScreen(width, height, offset int) string {
+	const keyCol = 20
 	titleStyle := lipgloss.NewStyle().Foreground(headerColor).Bold(true)
 	sectionStyle := lipgloss.NewStyle().Foreground(textColor).Bold(true)
 	keyStyle := lipgloss.NewStyle().Foreground(createColor).Bold(true)
 	warnStyle := lipgloss.NewStyle().Foreground(destroyColor)
 	descWidth := width - 4 - keyCol - 2
 
-	lines := []string{"", "  " + titleStyle.Render("State explorer keys") + fastMuted.Render("   (press any key to close)")}
+	var body []string
 	for _, sec := range stateHelpSections {
-		lines = append(lines, "", "  "+sectionStyle.Render(truncateRunes(sec.title, width-4)))
+		body = append(body, "", "  "+sectionStyle.Render(truncateRunes(sec.title, width-4)))
 		for _, e := range sec.entries {
 			does := truncateRunes(e.does, descWidth)
 			if e.warn {
 				does = warnStyle.Render(does)
 			}
-			lines = append(lines, "    "+keyStyle.Render(fmt.Sprintf("%-*s", keyCol, e.keys))+"  "+does)
+			key := keyStyle.Render(fmt.Sprintf("%-*s", keyCol, e.keys))
+			if e.styled != nil {
+				key = e.styled() + strings.Repeat(" ", max(0, keyCol-lipgloss.Width(e.keys)))
+			}
+			body = append(body, "    "+key+"  "+does)
 		}
 	}
-	if len(lines) > height {
-		lines = append(lines[:height-1], "  "+fastMuted.Render(truncateRunes("… make the terminal taller to see every key", width-4)))
+
+	// Title and hint line at the top stay put; the body scrolls.
+	room := height - 2
+	maxOffset := max(0, len(body)-room)
+	offset = min(max(offset, 0), maxOffset)
+	hint := "(press any key to close)"
+	if maxOffset > 0 {
+		hint = fmt.Sprintf("(j/k scroll, %d%% • any other key closes)", 100*offset/maxOffset)
 	}
+	lines := []string{"", "  " + titleStyle.Render("State explorer keys") + fastMuted.Render("   "+hint)}
+	end := min(len(body), offset+room)
+	lines = append(lines, body[offset:end]...)
 	for len(lines) < height {
 		lines = append(lines, "")
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines[:height], "\n")
 }
 
 // stateSortOrderLabel is sortOrderLabel for state mode.

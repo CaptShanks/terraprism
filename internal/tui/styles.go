@@ -216,7 +216,6 @@ var (
 	// read rather than diff context, so they're colored by type instead
 	// of muted (strings plain, numbers/bools cyan, null muted).
 	fastStateString fastStyle
-	fastStateScalar fastStyle
 )
 
 func initStyles() {
@@ -297,7 +296,6 @@ func initStyles() {
 	fastCreate = newFastStyle(lipgloss.NewStyle().Foreground(createColor))
 	fastDestroy = newFastStyle(lipgloss.NewStyle().Foreground(destroyColor))
 	fastStateString = newFastStyle(lipgloss.NewStyle().Foreground(textColor))
-	fastStateScalar = newFastStyle(lipgloss.NewStyle().Foreground(readColor))
 
 	// Help style
 	helpStyle = lipgloss.NewStyle().

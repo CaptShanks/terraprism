@@ -614,10 +614,36 @@ func TestStateHelpScreenFitsTerminalAndAnyKeyCloses(t *testing.T) {
 		if height == 50 && !strings.Contains(view, "the real infrastructure is NOT destroyed") {
 			t.Errorf("D's description missing:\n%s", view)
 		}
-		closed, _ := pressStateKey(t, hm, "j")
+		closed, _ := pressStateKey(t, hm, "x")
 		if strings.Contains(stripANSI(closed.View()), "State explorer keys") {
-			t.Error("any key should close the help screen")
+			t.Error("a non-scroll key should close the help screen")
 		}
+	}
+}
+
+// On a short terminal the key reference scrolls (j/k) instead of hiding
+// the rest, and its legend explains the row colors and symbols.
+func TestStateHelpScreenScrollsToLegendOnShortTerminal(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 150, Height: 20})
+	m, _ = pressStateKey(t, nm.(StateModel), "?")
+	if strings.Contains(stripANSI(m.View()), "tainted: the next apply replaces it") {
+		t.Fatal("legend should be below the fold on a 20-line terminal")
+	}
+	for i := 0; i < 60; i++ {
+		m, _ = pressStateKey(t, m, "j")
+	}
+	view := stripANSI(m.View())
+	if !strings.Contains(view, "State explorer keys") {
+		t.Fatal("j should scroll the help screen, not close it")
+	}
+	for _, want := range []string{"tainted: the next apply replaces it", "a data source", "q                     quit"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("scrolled to the end, missing %q:\n%s", want, view)
+		}
+	}
+	if got := strings.Count(m.View(), "\n") + 1; got != 20 {
+		t.Errorf("help screen is %d lines, want 20", got)
 	}
 }
 
@@ -733,5 +759,90 @@ func TestStateSearchFiltersInsideGroups(t *testing.T) {
 	}
 	if !strings.Contains(stripANSI(m.View()), "(1/1 matches)") {
 		t.Errorf("match count should count resources, not group headers:\n%s", stripANSI(m.View()))
+	}
+}
+
+func TestStateFilterShowsOnlyChosenKinds(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	m, _ = pressStateKey(t, m, "f")
+	if !m.view.filtering {
+		t.Fatal("f should open the filter picker in the state explorer")
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "data sources") || !strings.Contains(view, "tainted") {
+		t.Fatalf("state filter options missing:\n%s", view)
+	}
+	// Options: managed, data sources, tainted, deposed. Pick data sources.
+	m, _ = pressStateKey(t, m, "j")
+	m, _ = pressStateKey(t, m, " ")
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+
+	var resources []string
+	for _, r := range m.view.treeView.State().Rows() {
+		if info := r.Payload.(rowInfo); info.kind == rowResource {
+			resources = append(resources, r.ID)
+		}
+	}
+	if strings.Join(resources, ",") != "data.aws_region.current" {
+		t.Errorf("filtered to data sources, rows = %q", resources)
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "Filter: data sources") {
+		t.Errorf("filter status line missing:\n%s", view)
+	}
+}
+
+func TestStateBracketsJumpBetweenGroups(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	selectStateRow(t, &m, "type:aws_db_instance")
+	m, _ = pressStateKey(t, m, "]")
+	if id, _ := m.view.treeView.State().SelectedID(); id != "type:aws_instance" {
+		t.Errorf("] went to %q, want the next group header", id)
+	}
+	m, _ = pressStateKey(t, m, "[")
+	if id, _ := m.view.treeView.State().SelectedID(); id != "type:aws_db_instance" {
+		t.Errorf("[ went to %q, want the previous group header", id)
+	}
+	m, _ = pressStateKey(t, m, "[") // already the first group: stays
+	if id, _ := m.view.treeView.State().SelectedID(); id != "type:aws_db_instance" {
+		t.Errorf("[ on the first group moved to %q", id)
+	}
+}
+
+// Regression: an applied search, an active filter or a sort status line
+// each added 2 lines the layout didn't budget for, so both views grew
+// past the terminal and pushed the title off the top.
+func TestViewsFitTerminalWithSearchFilterAndSortActive(t *testing.T) {
+	const height = 30
+	lines := func(v string) int { return strings.Count(v, "\n") + 1 }
+
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: height})
+	m = typeStateSearch(t, nm.(StateModel), "aws")
+	if got := lines(m.View()); got != height {
+		t.Errorf("state view with search is %d lines, want %d", got, height)
+	}
+	m, _ = pressStateKey(t, m, "f")
+	m, _ = pressStateKey(t, m, " ")
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+	m, _ = pressStateKey(t, m, "s")
+	m, _ = pressStateKey(t, m, "j")
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+	if got := lines(m.View()); got != height {
+		t.Errorf("state view with search+filter+sort is %d lines, want %d", got, height)
+	}
+	m, _ = pressStateKey(t, m, "esc") // clears the filter
+	if got := lines(m.View()); got != height {
+		t.Errorf("state view after clearing the filter is %d lines, want %d", got, height)
+	}
+
+	pm, _ := NewModel(simplePlan(), "").Update(tea.WindowSizeMsg{Width: 120, Height: height})
+	for _, k := range []string{"/", "n", "u", "l"} {
+		pm, _ = pm.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+	}
+	pm, _ = pm.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if got := lines(pm.(Model).View()); got != height {
+		t.Errorf("plan view with search is %d lines, want %d", got, height)
 	}
 }
