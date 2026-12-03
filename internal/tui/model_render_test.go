@@ -342,6 +342,7 @@ func TestToggleSensitiveHotkeyRevealsRealValues(t *testing.T) {
 	model, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	mm := model.(Model)
 	mm.treeView.State().ExpandAll() // resources start collapsed by default; the sensitive row must be visible
+	mm.treeView.Refresh()           // a direct State() change isn't drawn until the next render
 
 	view := stripRenderANSI(mm.View())
 	if !strings.Contains(view, "(sensitive value)") {

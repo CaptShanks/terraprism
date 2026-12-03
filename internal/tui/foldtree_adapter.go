@@ -21,6 +21,7 @@ const (
 	rowUnchangedNote  // synthetic: one collapsed run of ActionNoOp attrs
 	rowSensitive
 	rowUserdata
+	rowStateGroup // state mode: a resource-type group header
 )
 
 // rowInfo carries everything the flat-loop renderer needs for one row,
@@ -36,14 +37,48 @@ type rowInfo struct {
 	attr     tfplan.Attribute
 	text     string
 	keyed    bool // for rowContainerHeader/rowMultilineHeader, rendered fresh each call
+
+	// group is the resource-type group a state-mode rowStateGroup (or a
+	// resource inside one) belongs to; nil outside state mode.
+	group *stateGroup
+
+	// searchExtra is appended to a rowResource's search text. State mode
+	// fills it with the resource's identifying values (id, arn, name...)
+	// so a cloud ID pasted from a console finds the resource owning it.
+	searchExtra string
 }
 
 // SearchText implements foldtree.Searchable for rowResource payloads,
 // matching what performSearch has always searched over: a resource's
-// address, type, and name.
+// address, type, and name (plus searchExtra, when set).
 func (info rowInfo) SearchText() string {
 	r := info.resource
-	return r.Address + " " + r.Type + " " + r.Name
+	s := r.Address + " " + r.Type + " " + r.Name
+	if info.searchExtra != "" {
+		s += " " + info.searchExtra
+	}
+	return s
+}
+
+// stateSearchAttrs are the top-level attributes whose values state mode
+// makes searchable, in addition to the address.
+var stateSearchAttrs = map[string]bool{
+	"id": true, "arn": true, "name": true, "self_link": true, "identifier": true,
+}
+
+// stateSearchExtra collects r's identifying, non-sensitive scalar values
+// for searchExtra.
+func stateSearchExtra(r tfplan.Resource) string {
+	var parts []string
+	for _, a := range r.Attributes {
+		if !stateSearchAttrs[a.Name] || a.Sensitive {
+			continue
+		}
+		if s, ok := a.New.(string); ok && s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // buildResourceNode converts one resource's attribute tree into a
@@ -61,14 +96,29 @@ func (info rowInfo) SearchText() string {
 // level, the same way foldtree itself prevents it at the cursor/scroll
 // level.
 func (m *Model) buildResourceNode(r tfplan.Resource) foldtree.Node {
+	return m.buildResourceNodeAt(r, 0, nil)
+}
+
+// buildResourceNodeAt is buildResourceNode for a resource at tree depth
+// depth (1 inside a state-mode type group), so its attributes indent
+// one level deeper than it.
+func (m *Model) buildResourceNodeAt(r tfplan.Resource, depth int, g *stateGroup) foldtree.Node {
+	info := rowInfo{kind: rowResource, resource: r, group: g}
+	if m.stateMode {
+		info.searchExtra = stateSearchExtra(r)
+	}
 	return foldtree.Node{
 		ID:          r.Address,
 		Height:      1,
 		Collapsible: true,
-		Payload:     rowInfo{kind: rowResource, resource: r},
-		Children:    m.buildAttributeNodes(r.Address, r.Attributes, 1, true),
+		Payload:     info,
+		Children:    m.buildAttributeNodes(r.Address, r.Attributes, depth+1, true),
 	}
 }
+
+// GroupsChildren implements foldtree.Grouping: a state-mode type group
+// only groups resources, so search matches the resources inside it.
+func (info rowInfo) GroupsChildren() bool { return info.kind == rowStateGroup }
 
 // buildAttributeNodes recursively converts attrs into foldtree.Nodes.
 // depth/keyed match renderAttributeTree's own parameters exactly (keyed
@@ -82,7 +132,10 @@ func (m *Model) buildAttributeNodes(address string, attrs []tfplan.Attribute, de
 	for i := 0; i < len(attrs); i++ {
 		attr := attrs[i]
 
-		if attr.Action == tfplan.ActionNoOp {
+		// In state mode every attribute is unchanged -- the values are the
+		// content being explored, not context around a diff -- so none of
+		// them are folded away into an "unchanged attributes hidden" note.
+		if attr.Action == tfplan.ActionNoOp && !m.stateMode {
 			run := 1
 			for i+run < len(attrs) && attrs[i+run].Action == tfplan.ActionNoOp {
 				run++

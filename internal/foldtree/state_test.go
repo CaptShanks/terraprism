@@ -418,3 +418,37 @@ func TestEmptyTreeIsSafe(t *testing.T) {
 	s.MoveMouse(5)
 	s.ToggleCollapse("nonexistent")
 }
+
+func TestSetCollapsedManyMatchesSetCollapsedLoop(t *testing.T) {
+	t.Parallel()
+	roots := []Node{
+		{ID: "a", Height: 1, Collapsible: true, Children: []Node{{ID: "a.1", Height: 1}}},
+		{ID: "b", Height: 1, Collapsible: true, Children: []Node{{ID: "b.1", Height: 1}}},
+		{ID: "c", Height: 1},
+	}
+	ids := func(s *State) []string {
+		var out []string
+		for _, r := range s.Rows() {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+
+	loop := New(10)
+	loop.SetTree(roots)
+	loop.SetCollapsed("a", true)
+	loop.SetCollapsed("b", true)
+
+	batch := New(10)
+	batch.SetTree(roots)
+	batch.SetCollapsedMany([]string{"a", "b"}, true)
+
+	if got, want := ids(batch), ids(loop); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("SetCollapsedMany rows = %v, want %v", got, want)
+	}
+
+	batch.SetCollapsedMany([]string{"a"}, false)
+	if got := strings.Join(ids(batch), ","); got != "a,a.1,b,c" {
+		t.Errorf("after expanding a: rows = %s", got)
+	}
+}

@@ -7,6 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- State explorer (`terraprism state list|show|rm`) rebuilt on the plan
+  view's foldable tree. The whole state now comes from one
+  `terraform show -json` call, read inside the TUI so the screen opens
+  immediately. It replaces a blocking `state list` up front plus one
+  `state show` subprocess per resource opened, and `state rm`/`taint`/
+  `untaint` and the reload after them no longer freeze the UI.
+- State explorer keys: `D`/`T`/`U` (were `d`/`x`, `t`, `u`) for
+  rm/taint/untaint, since `d`/`u` now page like the plan view. `Enter`
+  expands a resource in place instead of opening a separate detail view.
+- State explorer search matches every word of the query as typed instead
+  of fuzzy letters. Fuzzy matching over ARNs and ids accepted most of a
+  real state (`kms` matched 300 of 434 resources containing no "kms").
+  Each word is highlighted, and a row matched by its id/arn/name rather
+  than its address shows that value.
+- State explorer footer spells out what each key does (`D: remove from
+  state`, `T: taint (replace on next apply)`) instead of abbreviations,
+  dropping less-used keys on narrow terminals rather than shortening
+  them; "marked" is now "selected".
+- State explorer looks like the plan/apply view: rows use the plan's
+  action palette and symbols (data sources `≤` in the read color, tainted
+  `±` "will be replaced on next apply", deposed `-` "will be destroyed on
+  next apply"), status messages are the plan/apply full-width banners,
+  and loading shows the same running-command banner with the output pane
+  open, hiding it once the state is shown.
+- State explorer groups resources by type (`aws_iam_role (30)`,
+  `data.aws_partition (34)`), managed types first, each group a foldable
+  header in its own color with its resources in that color, so groups
+  read as blocks. Neighboring groups always differ; tainted and deposed
+  resources keep their warning colors. Space on a group header selects
+  or unselects the whole group. Search matches the resources inside
+  groups, opens the groups holding a match, and puts the cursor on the
+  first match.
+
+### Added
+
+- Plan view: `Tab` switches the keys between the output pane and the plan
+  while both are on screen, so the plan can be browsed, folded and
+  searched while `plan`/`apply` output streams. The plan gets most of the
+  screen while it has focus; quitting stays disabled until the command
+  finishes.
+- State explorer: resource values shown as a foldable tree (JSON policies
+  pretty-printed, multi-line strings and user_data readable), secrets
+  redacted until `x`, tainted/deposed badges and each resource's id on
+  its row, a header summary (resources, data sources, modules, tainted,
+  selected), search by identifying values (`id`, `arn`, `name`, ...), sort
+  by module, `Y` to copy a resource as JSON, `r` to reload, address
+  arguments as filters (`terraprism state show module.vpc`), and an
+  output pane logging every state command and its output.
+- State explorer `M`: move or rename in state (`state mv`). One resource
+  gets a new address (prompt prefilled with the current one); a
+  selection moves into a module, each resource keeping its own address
+  within it. Destinations already in state are rejected before anything
+  runs; confirmation required, infrastructure untouched.
+- State explorer `f` filters to managed resources, data sources,
+  tainted or deposed; `[`/`]` jump between resource type groups.
+- State explorer `?` key reference: every key grouped by task with a
+  plain-words description, including what `D`/`M`/`T`/`U` do to real
+  infrastructure, and a legend for the row colors and symbols. Scrolls
+  with `j`/`k` on short terminals.
+
+### Performance
+
+- Plan and state views render only the rows on screen instead of the
+  whole tree on every keystroke: a cursor move on a 10,000-resource state
+  went from ~17ms to ~0.2ms, and on a real 434-resource state from ~1ms
+  to ~0.3ms. Search keystrokes no longer rebuild a parent map of every
+  node or re-lower-case every row's search text (10,000 resources:
+  ~11ms to ~1ms per key).
+
+### Fixed
+
+- Plan and state views: an applied search, an active filter, a sort
+  status line or a plan/apply banner each added lines the layout didn't
+  budget for, so the screen grew past the terminal and pushed the title
+  off the top.
+- State explorer: building the tree for a real 434-resource state took
+  ~250ms on every load, reload and sort (now ~50ms), because word-wrapping
+  long single-token values (base64, certificates) was quadratic in their
+  length. Values over 4KB are shown as a 1,000-character preview.
+- Plan and state views rendered 2 lines taller than the terminal, which
+  pushed the title off the top of the screen.
+- The plan view's first frame could show every resource expanded until
+  the first keypress; default fold state is now applied before the tree
+  is drawn, which also makes building the tree for a large plan or state
+  linear instead of quadratic (2,000-resource state: 1.2s to 47ms).
+- `taint`/`untaint` from the state view now pass the user's `-state=`
+  flag, like `state rm` already did.
+
 ## [0.14.0] - 2026-12-02
 
 ### Added

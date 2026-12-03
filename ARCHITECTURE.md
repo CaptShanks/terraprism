@@ -73,7 +73,7 @@ flowchart TD
 | `internal/tfplan` | Decodes `terraform show -json` via `hashicorp/terraform-json`, builds the pre-diffed `Attribute` tree, exposes plan-wide summary counts | *(none — leaf package)* |
 | `internal/history` | Persists/lists/renames plan & apply runs as JSON envelope files, and owns `~/.terraprism/` as the one directory both history files and `runner`'s interim `.tfplan` files live in | *(none)* |
 | `internal/tui` | Renders a `*tfplan.Plan` — either interactively (Bubble Tea `Model`) or flat (`PrintPlan`) — and, for `plan`/`apply`/`destroy`, drives `internal/runner`'s streaming functions itself from inside the running program | `tfplan`, `runner`, `history` (picker only), `updater` (update nudge), `foldtree` (navigation, rendering, search, pickers, log pane) |
-| `internal/foldtree` | A generic, plan-agnostic TUI toolkit, not just navigation: `State` (cursor+scroll+collapse), `TreeView` (a full render+search `tea.Model` built on `State`), `Picker[T]` (a generic picker overlay), `LogPane` (an autoscrolling, searchable text pane), and `SplitView` (a primary+auxiliary pane compositor) | *(none — leaf package)* |
+| `internal/foldtree` | A generic, plan-agnostic TUI toolkit, not just navigation: `State` (cursor+scroll+collapse), `TreeView` (a render+search `tea.Model` built on `State`; it renders only the rows on screen, and `Grouping` payloads let search and `n`/`N` step through a group's items), `Picker[T]` (a generic picker overlay), `LogPane` (an autoscrolling, searchable text pane), and `SplitView` (a primary+auxiliary pane compositor) | *(none — leaf package)* |
 | `internal/updater` | Checks GitHub Releases for newer versions and self-updates the binary | *(none)* |
 
 ## File Tree
@@ -117,6 +117,7 @@ file(s) they test where the mapping is obvious.
 
 - **`runner.go`** — Shells out to `terraform`/`tofu`: `RunPlan` (synchronous, wraps `PlanStream`), `PlanStream` (streams `plan` output then decodes via `show -json`), `ApplyStream` (streams `apply -auto-approve` output), and `DetectCommand`. `reserveTempPlanFile` writes the interim binary plan file into `history.EnsureHistoryDir()` (i.e. `~/.terraprism/`, not the OS temp directory) and best-effort sweeps stale ones via `history.CleanupStalePlanFiles()` before creating a new one.
 - **`runner_test.go`** — Drives all of the above against a stand-in shell script (`Options.Cmd` is just an executable path) instead of shimming `PATH`.
+- **`state.go`** — The state explorer's subprocesses: `ShowState` (one `show -json [statefile]` for the whole state), `RunStateOp` (`state rm` with every address in one call, or `taint`/`untaint` once per address, stopping at the first failure), and `ParseStateArgs`, which splits the user's extra arguments into pass-through flags and `state list`-style address filters. Tested in **`state_test.go`** against a call-recording stand-in script.
 
 ### `internal/tfplan/`
 
@@ -124,6 +125,7 @@ file(s) they test where the mapping is obvious.
 - **`types.go`** — The data model: `Plan`, `Resource`, `Attribute`, `Action`, `ValueKind`, `ReplacePattern`.
 - **`decode.go`** — `Decode`/`DecodeBytes`, unmarshaling `terraform show -json` via `hashicorp/terraform-json` and driving the recursive convert walk.
 - **`convert.go`** — The recursive `before`/`after`/`after_unknown` walk that builds one pre-diffed `Attribute` tree per resource.
+- **`state.go`** — `DecodeStateBytes`: decodes `terraform show -json` *state* output (root and child modules, depth-first) into `State`, reusing `buildAttribute` with before == after so every node is `ActionNoOp` and renders through the same tree code as a plan; also `MatchesAddressFilter` for `state list <address>`-style filtering. Tested in **`state_test.go`**.
 - **`sensitivity.go`** — Resolves `before_sensitive`/`after_sensitive`/`after_unknown` (themselves value-shaped boolean trees) down to per-attribute `Sensitive`/`Computed` flags.
 - **`decode_test.go`** — Tests against hand-authored fixtures plus real `terraform`/`tofu` captures (`testdata/*.json`).
 
@@ -148,7 +150,7 @@ file(s) they test where the mapping is obvious.
 - **`decode_userdata.go`** — Detects and decodes `user_data`/`user_data_base64`-shaped values (base64, gzip, hex) for readable diffing.
 - **`print.go`** — Non-interactive flat renderer (`PrintPlan`) for `-p`/`--print` mode; walks `Attribute` directly, no cursor or fold state.
 - **`picker.go`** — `PickerModel`, the plan/apply **history** picker (unrelated to `foldtree.Picker[T]` despite the similar name).
-- **`state_model.go`** — `StateModel`, the separate `terraform state list/show/rm` browser TUI, with its own hand-rolled cursor/viewport (a known, explicitly out-of-scope duplicate of the pattern `foldtree` replaced elsewhere).
+- **`state_model.go`** — `StateModel`, the `terraform state list/show/rm` explorer. It reads the whole state once via `runner.ShowState` (`show -json`, decoded by `tfplan.DecodeStateBytes` into the same `Resource`/`Attribute` model, every node `ActionNoOp`) and renders it through a `Model` built in **state mode** (`newStateViewModel`): no-op attributes are shown instead of folded into an "unchanged attributes hidden" note, values are colored by type, and resource rows show marks, ids, and tainted/deposed badges. `StateModel` itself only adds marking, the `state rm`/`taint`/`untaint` confirmation flow (run via `runner.RunStateOp`), reloading, and copying. Data `RenderRow` must see live (marks, loaded) lives in a shared `*stateShared`, because `TreeView` renders through the `Model` snapshot it was constructed with. Covered by **`state_model_test.go`** (end-to-end through a fake-`terraform` script, plus build and keystroke benchmarks on a 2,000-resource state).
 - **`model.go` behavior** is covered by **`model_render_test.go`** (attribute-tree rendering fidelity), **`scroll_test.go`** (mouse/keyboard scroll wiring), **`expand_bug_test.go`** (scoped vs. global expand/collapse), **`foldtree_adapter_test.go`** (node-height-matches-rendered-text, the core adapter invariant), **`output_pane_test.go`** (output-pane toggling, sizing, and key routing), **`apply_stream_test.go`** and **`plan_stream_test.go`** (end-to-end streaming through a real fake-`terraform` subprocess), and **`benchmark_test.go`** (rebuild/resize performance on a large synthetic plan).
 - **`decode_userdata_test.go`**, **`styles_test.go`** — Tests for their same-named files.
 

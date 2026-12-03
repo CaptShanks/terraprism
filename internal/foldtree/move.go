@@ -121,7 +121,7 @@ func (s *State) SelectParent() {
 	if !ok {
 		return
 	}
-	parentID, ok := s.parent[id]
+	parentID, ok := s.parentOf(id)
 	if !ok {
 		return
 	}

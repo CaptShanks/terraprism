@@ -1,1152 +1,1427 @@
 package tui
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"regexp"
-	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aymanbagabas/go-osc52/v2"
-	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/CaptShanks/terraprism/internal/foldtree"
+	"github.com/CaptShanks/terraprism/internal/runner"
+	"github.com/CaptShanks/terraprism/internal/tfplan"
 )
 
-// StateSortOrder defines how state addresses are ordered
-type StateSortOrder string
-
-const (
-	StateSortDefault     StateSortOrder = "default"
-	StateSortByAddress   StateSortOrder = "address"
-	StateSortByType      StateSortOrder = "type"
-	StateSortByModuleDepth StateSortOrder = "moduleDepth"
-)
-
-var stateSortOptions = []StateSortOrder{
-	StateSortDefault, StateSortByAddress, StateSortByType, StateSortByModuleDepth,
-}
-
-// ansiEscape matches common ANSI escape sequences (SGR, CSI, etc.)
-var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
-
-func stripANSI(s string) string {
-	return ansiEscape.ReplaceAllString(s, "")
-}
-
-// copyFeedbackClearMsg clears the "Copied!" message after a delay
-type copyFeedbackClearMsg struct{}
-
-// flashMsgClearMsg clears the flash message after a delay
-type flashMsgClearMsg struct{}
-
-// stateShowResultMsg is sent when async state show completes (all addresses in parallel)
-type stateShowResultMsg struct {
-	results map[string]string // addr -> content
-	errors  map[string]error  // addr -> err
-}
-
-// stateShowAllCmd runs terraform state show for all addresses in parallel
-func stateShowAllCmd(tfCmd string, addrs []string, tfStateArgs []string) tea.Cmd {
-	return func() tea.Msg {
-		results := make(map[string]string)
-		errors := make(map[string]error)
-		type result struct {
-			addr    string
-			content string
-			err     error
-		}
-		ch := make(chan result, len(addrs))
-		for _, addr := range addrs {
-			go func(addr string) {
-				args := append([]string{"state", "show", addr}, tfStateArgs...)
-				cmd := exec.Command(tfCmd, args...)
-				output, err := cmd.CombinedOutput()
-				ch <- result{addr, string(output), err}
-			}(addr)
-		}
-		for range addrs {
-			r := <-ch
-			results[r.addr] = r.content
-			if r.err != nil {
-				errors[r.addr] = r.err
-			}
-		}
-		return stateShowResultMsg{results: results, errors: errors}
-	}
-}
-
-// stateAddressStyle returns a style for the address based on resource type
-func stateAddressStyle(addr string) lipgloss.Style {
-	typ := stateAddressType(addr)
-	switch {
-	case strings.HasPrefix(typ, "module"):
-		return lipgloss.NewStyle().Foreground(replaceColor)
-	case strings.HasPrefix(typ, "aws_"):
-		return lipgloss.NewStyle().Foreground(headerColor)
-	case strings.HasPrefix(typ, "google_"):
-		return lipgloss.NewStyle().Foreground(createColor)
-	case strings.HasPrefix(typ, "azurerm_"):
-		return lipgloss.NewStyle().Foreground(readColor)
-	default:
-		return lipgloss.NewStyle().Foreground(textColor)
-	}
-}
-
-// StateModel represents the TUI state for terraform state list/show/rm
+// StateModel is the interactive state explorer behind `terraprism state
+// list|show|rm`. It reads the whole state with a single `show -json`
+// and renders it through the same foldable tree Model the plan view
+// uses (in state mode), adding only what's specific to state: marking
+// resources, running `state rm`/`taint`/`untaint` on them, and
+// reloading afterwards.
 type StateModel struct {
-	addresses    []string
-	tfCmd        string
-	tfStateArgs  []string
-	version      string
-	cursor       int
-	viewport     viewport.Model
-	ready        bool
-	width        int
-	height       int
-	searching    bool
-	searchInput  textinput.Model
-	searchQuery  string
-	searchMatches []int
-	currentMatch int
+	view   Model
+	shared *stateShared
 
-	// Sort
-	sortOrder  StateSortOrder
-	sorting    bool
-	sortCursor int
+	tfCmd runner.TFCommand
+	args  runner.StateArgs
 
-	// Selection (keyed by address, persists across search/sort)
-	selected          map[string]bool
-	lastSelectedAddress string
+	spinner spinner.Model
 
-	// Detail view
-	showingDetail      bool
-	detailContent      string
-	detailViewport     viewport.Model
-	detailLoading      bool
-	detailAddresses    []string
-	detailSearchQuery string
-	detailSearchInput textinput.Model
-	detailExpanded    map[int]bool
-	detailBlocks      []string
-	detailCopyFeedback string // "Copied!" shown briefly after y
+	// addrSet holds every loaded resource address, for mapping a selected
+	// tree row (whose ID is "<address>#<path>" for attribute rows) back to
+	// the resource it belongs to.
+	addrSet map[string]bool
 
-	// Confirmation
-	confirmMode   string // "", "rm", "taint", "untaint", "show"
+	loading bool
+	loadErr error
+
+	// markAnchor is the last address toggled with space, the anchor for
+	// Ctrl+Space range marking.
+	markAnchor string
+
+	confirmOp      runner.StateOp // "" when no confirmation is pending
 	confirmTargets []string
+	confirmMoves   []runner.StateMove // for confirmOp == StateOpMove
 
-	// Flash message (non-intrusive feedback, cleared after delay)
-	flashMsg string
+	// moving is true while the 'M' destination prompt is open, for
+	// moveSources (one resource: its new address; several: the module
+	// to move them into).
+	moving      bool
+	moveSources []string
+	moveInput   textinput.Model
 
-	// Tainted resources (addr -> true), updated on taint/untaint and parsed from state show
-	tainted map[string]bool
+	running    bool
+	runningCmd string
+
+	flash    string
+	flashErr bool
+	flashSeq int
+
+	// logLines accumulates every state command run this session and its
+	// output, shown in the output pane ('o').
+	logLines []string
+
+	// showHelp is true while the full key reference ('?') is open;
+	// helpOffset is how far it's scrolled.
+	showHelp   bool
+	helpOffset int
 }
 
-// NewStateModel creates a new state TUI model
-func NewStateModel(addresses []string, tfCmd string, tfStateArgs []string, version string) StateModel {
-	ti := textinput.New()
-	ti.Placeholder = "Search..."
-	ti.CharLimit = 100
-	ti.Width = 40
-
-	detailTi := textinput.New()
-	detailTi.Placeholder = "Search in content..."
-	detailTi.CharLimit = 100
-	detailTi.Width = 40
-
-	return StateModel{
-		addresses:         addresses,
-		tfCmd:             tfCmd,
-		tfStateArgs:       tfStateArgs,
-		version:           version,
-		searchInput:       ti,
-		detailSearchInput: detailTi,
-		searchMatches:     []int{},
-		sortOrder:         StateSortDefault,
-		selected:          make(map[string]bool),
-		detailExpanded:    make(map[int]bool),
-		tainted:           make(map[string]bool),
+// NewStateModel creates the state explorer. args are the user's extra
+// arguments after `state list|show|rm`: flags (e.g. -state=<path>) are
+// passed to the mutating commands, and addresses narrow what's shown the
+// way `terraform state list <address>` does. Nothing runs until Init.
+func NewStateModel(tfCmd runner.TFCommand, args []string, version string) StateModel {
+	shared := &stateShared{marks: make(map[string]bool)}
+	m := StateModel{
+		view:    newStateViewModel(version, shared),
+		shared:  shared,
+		tfCmd:   tfCmd,
+		args:    runner.ParseStateArgs(args),
+		spinner: spinner.New(spinner.WithSpinner(spinner.Dot)),
+		addrSet: make(map[string]bool),
+		loading: true,
 	}
+	// Like `terraprism plan`: the output pane is open while the first
+	// read runs, and hides itself once the state is shown.
+	m.appendLog("$ " + m.showCmdLine())
+	m.view.outputPane.SetVisible(true)
+	return m
 }
 
-func (m *StateModel) sortedAddresses() []string {
-	indices := make([]int, len(m.addresses))
-	for i := range m.addresses {
-		indices[i] = i
-	}
-	if m.sortOrder == StateSortDefault || m.sortOrder == "" {
-		return m.addresses
-	}
-	sort.Slice(indices, func(i, j int) bool {
-		a, b := m.addresses[indices[i]], m.addresses[indices[j]]
-		switch m.sortOrder {
-		case StateSortByAddress:
-			return a < b
-		case StateSortByType:
-			ta, tb := stateAddressType(a), stateAddressType(b)
-			if ta != tb {
-				return ta < tb
-			}
-			return a < b
-		case StateSortByModuleDepth:
-			da, db := stateModuleDepth(a), stateModuleDepth(b)
-			if da != db {
-				return da < db
-			}
-			return a < b
-		}
-		return false
-	})
-	result := make([]string, len(indices))
-	for i, idx := range indices {
-		result[i] = m.addresses[idx]
-	}
-	return result
+// stateLoadedMsg carries the result of one `show -json` run.
+type stateLoadedMsg struct {
+	state *tfplan.State
+	err   error
 }
 
-func stateAddressType(addr string) string {
-	parts := strings.Split(addr, ".")
-	if len(parts) >= 2 {
-		return parts[len(parts)-2]
-	}
-	return addr
+// stateOpDoneMsg carries the result of one `state rm`/`taint`/`untaint`.
+type stateOpDoneMsg struct {
+	op      runner.StateOp
+	targets []string
+	result  runner.StateOpResult
+	err     error
 }
 
-func stateModuleDepth(addr string) int {
-	return strings.Count(addr, ".")
-}
+// stateFlashClearMsg clears the flash message it was scheduled for (seq
+// guards against clearing a newer message).
+type stateFlashClearMsg struct{ seq int }
 
-func (m *StateModel) displayedAddresses() []string {
-	sorted := m.sortedAddresses()
-	if m.searchQuery == "" {
-		return sorted
-	}
-	if len(m.searchMatches) == 0 {
-		return []string{}
-	}
-	result := make([]string, 0, len(m.searchMatches))
-	for _, idx := range m.searchMatches {
-		if idx >= 0 && idx < len(sorted) {
-			result = append(result, sorted[idx])
-		}
-	}
-	return result
-}
-
-func (m *StateModel) performSearch() {
-	m.searchMatches = []int{}
-	m.currentMatch = 0
-	if m.searchQuery == "" {
-		return
-	}
-	terms := strings.Fields(strings.ToLower(m.searchQuery))
-	if len(terms) == 0 {
-		return
-	}
-	sorted := m.sortedAddresses()
-	for i, addr := range sorted {
-		searchable := strings.ToLower(addr)
-		allMatch := true
-		for _, term := range terms {
-			if !strings.Contains(searchable, term) {
-				allMatch = false
-				break
-			}
-		}
-		if allMatch {
-			m.searchMatches = append(m.searchMatches, i)
-		}
-	}
-	if len(m.searchMatches) > 0 {
-		m.cursor = 0
-		m.currentMatch = 0
-	}
-}
-
-func (m *StateModel) clampCursor() {
-	displayed := m.displayedAddresses()
-	if m.cursor >= len(displayed) {
-		if len(displayed) > 0 {
-			m.cursor = len(displayed) - 1
-		} else {
-			m.cursor = 0
-		}
-	}
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-}
-
-// syncViewportToCursor scrolls the list viewport so the cursor stays visible
-func (m *StateModel) syncViewportToCursor() {
-	displayed := m.displayedAddresses()
-	if len(displayed) == 0 {
-		return
-	}
-	h := m.viewport.Height - m.viewport.Style.GetVerticalFrameSize()
-	if h <= 0 {
-		h = m.viewport.Height
-	}
-	if h <= 0 {
-		h = 1
-	}
-	maxOffset := len(displayed) - h
-	if maxOffset < 0 {
-		maxOffset = 0
-	}
-	if m.cursor < m.viewport.YOffset {
-		m.viewport.SetYOffset(m.cursor)
-	} else if m.cursor >= m.viewport.YOffset+h {
-		m.viewport.SetYOffset(m.cursor - h + 1)
-	}
-	if m.viewport.YOffset > maxOffset {
-		m.viewport.SetYOffset(maxOffset)
-	}
-}
-
-func (m *StateModel) getSelectedAddresses() []string {
-	displayed := m.displayedAddresses()
-	var out []string
-	for addr := range m.selected {
-		for _, d := range displayed {
-			if d == addr {
-				out = append(out, addr)
-				break
-			}
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	if len(displayed) > 0 && m.cursor >= 0 && m.cursor < len(displayed) {
-		return []string{displayed[m.cursor]}
-	}
-	return nil
-}
-
-// runStateRm runs terraform state rm and returns (output, error). Does not print to terminal.
-func (m *StateModel) runStateRm(addrs []string) (string, error) {
-	args := append([]string{"state", "rm"}, m.tfStateArgs...)
-	args = append(args, addrs...)
-	cmd := exec.Command(m.tfCmd, args...)
-	output, err := cmd.CombinedOutput()
-	return string(output), err
-}
-
-// runTaint runs terraform taint and returns (output, error). Does not print to terminal.
-func (m *StateModel) runTaint(addr string) (string, error) {
-	cmd := exec.Command(m.tfCmd, "taint", addr)
-	output, err := cmd.CombinedOutput()
-	return string(output), err
-}
-
-// runUntaint runs terraform untaint and returns (output, error). Does not print to terminal.
-func (m *StateModel) runUntaint(addr string) (string, error) {
-	cmd := exec.Command(m.tfCmd, "untaint", addr)
-	output, err := cmd.CombinedOutput()
-	return string(output), err
-}
-
-func (m *StateModel) refreshAddresses() {
-	args := append([]string{"state", "list"}, m.tfStateArgs...)
-	cmd := exec.Command(m.tfCmd, args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return
-	}
-	lines := strings.Split(string(output), "\n")
-	var addrs []string
-	for _, line := range lines {
-		addr := strings.TrimSpace(line)
-		if addr != "" {
-			addrs = append(addrs, addr)
-		}
-	}
-	m.addresses = addrs
-	// Clear selection for addresses that no longer exist
-	for addr := range m.selected {
-		found := false
-		for _, a := range addrs {
-			if a == addr {
-				found = true
-				break
-			}
-		}
-		if !found {
-			delete(m.selected, addr)
-		}
-	}
-}
-
+// Init starts loading the state (and the update check).
 func (m StateModel) Init() tea.Cmd {
-	return nil
+	return tea.Batch(m.view.Init(), m.loadCmd(), m.spinner.Tick)
 }
 
+func (m StateModel) loadCmd() tea.Cmd {
+	tfCmd, args := m.tfCmd, m.args
+	return func() tea.Msg {
+		st, err := runner.ShowState(context.Background(), tfCmd, "", args)
+		return stateLoadedMsg{state: st, err: err}
+	}
+}
+
+func (m StateModel) opCmd(op runner.StateOp, targets []string) tea.Cmd {
+	tfCmd, args := m.tfCmd, m.args
+	if op == runner.StateOpMove {
+		moves := m.confirmMoves
+		return func() tea.Msg {
+			res, err := runner.RunStateMoves(context.Background(), tfCmd, "", args, moves)
+			return stateOpDoneMsg{op: op, targets: targets, result: res, err: err}
+		}
+	}
+	return func() tea.Msg {
+		res, err := runner.RunStateOp(context.Background(), tfCmd, "", args, op, targets)
+		return stateOpDoneMsg{op: op, targets: targets, result: res, err: err}
+	}
+}
+
+// Update handles messages.
 func (m StateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-	var cmds []tea.Cmd
-
 	switch msg := msg.(type) {
-	case copyFeedbackClearMsg:
-		m.detailCopyFeedback = ""
-		return m, nil
-	case flashMsgClearMsg:
-		m.flashMsg = ""
-		return m, nil
-	case stateShowResultMsg:
-		var sb strings.Builder
-		for _, addr := range m.detailAddresses {
-			if err, ok := msg.errors[addr]; ok {
-				fmt.Fprintf(&sb, "# %s (error: %v)\n%s\n\n", addr, err, msg.results[addr])
-			} else {
-				fmt.Fprintf(&sb, "# %s\n%s\n\n", addr, msg.results[addr])
-			}
+	case stateLoadedMsg:
+		return m.handleLoaded(msg)
+
+	case stateOpDoneMsg:
+		return m.handleOpDone(msg)
+
+	case stateFlashClearMsg:
+		if msg.seq == m.flashSeq {
+			m.flash = ""
 		}
-		m.detailContent = sb.String()
-		m.detailLoading = false
-		m.detailBlocks = parseDetailBlocks(m.detailContent)
-		for i := range m.detailBlocks {
-			m.detailExpanded[i] = true
-		}
-		// Parse tainted status from block headers (e.g. "# addr: (tainted)")
-		for _, block := range m.detailBlocks {
-			if addr := parseBlockAddress(block); addr != "" && strings.Contains(block, "(tainted)") {
-				m.tainted[addr] = true
-			}
-		}
-		w, h := m.width-4, m.height-8
-		if w < 20 {
-			w = 20
-		}
-		if h < 10 {
-			h = 10
-		}
-		if m.detailViewport.Height == 0 {
-			m.detailViewport = viewport.New(w, h)
-		} else {
-			m.detailViewport.Width = w
-			m.detailViewport.Height = h
-		}
-		m.detailViewport.SetContent(m.renderDetailContent())
-		m.detailViewport.GotoTop()
 		return m, nil
 
-	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		headerHeight := 4
-		footerHeight := 4
-		if !m.ready {
-			m.viewport = viewport.New(msg.Width-4, msg.Height-headerHeight-footerHeight)
-			m.ready = true
-		} else {
-			m.viewport.Width = msg.Width - 4
-			m.viewport.Height = msg.Height - headerHeight - footerHeight
+	case spinner.TickMsg:
+		if !m.loading && !m.running {
+			return m, nil
 		}
-		if m.showingDetail {
-			m.detailViewport.Width = msg.Width - 4
-			m.detailViewport.Height = msg.Height - headerHeight - footerHeight
-		}
-		m.viewport.SetContent(m.renderList())
-		m.syncViewportToCursor()
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
 
 	case tea.KeyMsg:
-		if m.showingDetail {
-			return m.handleDetailKey(msg)
-		}
-		if m.confirmMode != "" {
-			return m.handleConfirmKey(msg)
-		}
-		if m.sorting {
-			return m.handleSortKey(msg)
-		}
-		if m.searching {
-			switch msg.String() {
-			case "enter":
-				m.searching = false
-				m.searchQuery = m.searchInput.Value()
-				m.performSearch()
-				m.clampCursor()
-				m.viewport.SetContent(m.renderList())
-				m.syncViewportToCursor()
-			case "esc":
-				m.searching = false
-				m.searchInput.SetValue("")
-				m.searchQuery = ""
-				m.searchMatches = []int{}
-				m.clampCursor()
-				m.viewport.SetContent(m.renderList())
-				m.syncViewportToCursor()
-			case "up":
-				if m.cursor > 0 {
-					m.cursor--
-					m.viewport.SetContent(m.renderList())
-					m.syncViewportToCursor()
-				}
-			case "down":
-				displayed := m.displayedAddresses()
-				if m.cursor < len(displayed)-1 {
-					m.cursor++
-					m.viewport.SetContent(m.renderList())
-					m.syncViewportToCursor()
-				}
-			default:
-				m.searchInput, cmd = m.searchInput.Update(msg)
-				m.searchQuery = m.searchInput.Value()
-				m.performSearch()
-				m.clampCursor()
-				m.viewport.SetContent(m.renderList())
-				m.syncViewportToCursor()
-				cmds = append(cmds, cmd)
-			}
-			return m, tea.Batch(cmds...)
-		}
-		return m.handleListKey(msg)
+		return m.handleKey(msg)
 	}
 
-	return m, tea.Batch(cmds...)
+	if m.moving { // e.g. the prompt's cursor blink
+		var cmd tea.Cmd
+		m.moveInput, cmd = m.moveInput.Update(msg)
+		nm, vcmd := m.delegate(msg)
+		return nm, tea.Batch(cmd, vcmd)
+	}
+	return m.delegate(msg)
 }
 
-func (m *StateModel) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	displayed := m.displayedAddresses()
+func (m StateModel) delegate(msg tea.Msg) (tea.Model, tea.Cmd) {
+	nv, cmd := m.view.Update(msg)
+	m.view = nv.(Model)
+	return m, cmd
+}
 
-	// Ctrl+Space for range select (use key.Matches - terminal-dependent)
-		if key.Matches(msg, key.NewBinding(key.WithKeys("ctrl+space", "ctrl+ ", "ctrl+@"))) {
-		if len(displayed) > 0 && m.cursor >= 0 && m.cursor < len(displayed) {
-			anchorIdx := -1
-			for i, a := range displayed {
-				if a == m.lastSelectedAddress {
-					anchorIdx = i
-					break
-				}
-			}
-			if anchorIdx < 0 {
-				anchorIdx = m.cursor
-				m.lastSelectedAddress = displayed[m.cursor]
-			}
-			minIdx, maxIdx := anchorIdx, m.cursor
-			if minIdx > maxIdx {
-				minIdx, maxIdx = maxIdx, minIdx
-			}
-			for i := minIdx; i <= maxIdx; i++ {
-				m.selected[displayed[i]] = true
-			}
-			m.viewport.SetContent(m.renderList())
-			m.syncViewportToCursor()
-		}
-		return m, nil
+// filterStateResources keeps the resources `terraform state list` would
+// list for the same arguments: those under any address filter, and,
+// with -id=<id>, only those whose id attribute equals it.
+func filterStateResources(resources []tfplan.Resource, sa runner.StateArgs) []tfplan.Resource {
+	id := sa.IDFilter()
+	if len(sa.Filters) == 0 && id == "" {
+		return resources
 	}
-
-	key := msg.String()
-	switch key {
-	case "q", "ctrl+c":
-		return m, tea.Quit
-	case "esc":
-		m.selected = make(map[string]bool)
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
-			m.viewport.SetContent(m.renderList())
-			m.syncViewportToCursor()
+	var kept []tfplan.Resource
+	for _, r := range resources {
+		if id != "" && stateResourceID(r) != id {
+			continue
 		}
-		return m, nil
-	case "down", "j":
-		if m.cursor < len(displayed)-1 {
-			m.cursor++
-			m.viewport.SetContent(m.renderList())
-			m.syncViewportToCursor()
+		if len(sa.Filters) == 0 {
+			kept = append(kept, r)
+			continue
 		}
-		return m, nil
-	case " ":
-		if len(displayed) > 0 && m.cursor >= 0 && m.cursor < len(displayed) {
-			addr := displayed[m.cursor]
-			m.selected[addr] = !m.selected[addr]
-			m.lastSelectedAddress = addr
-			m.viewport.SetContent(m.renderList())
-		}
-		return m, nil
-	case "enter":
-		targets := m.getSelectedAddresses()
-		if len(targets) == 0 {
-			return m, nil
-		}
-		m.detailAddresses = targets
-		m.detailLoading = true
-		m.showingDetail = true
-		m.detailContent = ""
-		m.detailBlocks = nil
-		m.detailExpanded = make(map[int]bool)
-		// Run all state show in parallel
-		return m, stateShowAllCmd(m.tfCmd, targets, m.tfStateArgs)
-	case "t":
-		targets := m.getSelectedAddresses()
-		if len(targets) == 0 {
-			return m, nil
-		}
-		m.confirmMode = "taint"
-		m.confirmTargets = targets
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "u":
-		targets := m.getSelectedAddresses()
-		if len(targets) == 0 {
-			return m, nil
-		}
-		m.confirmMode = "untaint"
-		m.confirmTargets = targets
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "d", "x":
-		targets := m.getSelectedAddresses()
-		if len(targets) == 0 {
-			return m, nil
-		}
-		m.confirmMode = "rm"
-		m.confirmTargets = targets
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "/":
-		m.searching = true
-		m.searchInput.Focus()
-		return m, textinput.Blink
-	case "f", "s":
-		m.sorting = true
-		m.sortCursor = 0
-		for i, opt := range stateSortOptions {
-			if opt == m.sortOrder {
-				m.sortCursor = i
+		for _, f := range sa.Filters {
+			if tfplan.MatchesAddressFilter(r.Address, f) {
+				kept = append(kept, r)
 				break
 			}
 		}
-		return m, nil
-	case "g":
-		m.cursor = 0
-		m.viewport.GotoTop()
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "G":
-		if len(displayed) > 0 {
-			m.cursor = len(displayed) - 1
-			m.viewport.SetContent(m.renderList())
-			m.syncViewportToCursor()
-		}
-		return m, nil
-	case "pgdown":
-		h := m.viewport.Height - m.viewport.Style.GetVerticalFrameSize()
-		if h <= 0 {
-			h = m.viewport.Height
-		}
-		if h <= 0 {
-			h = 1
-		}
-		if m.cursor+h < len(displayed) {
-			m.cursor += h
-		} else {
-			m.cursor = len(displayed) - 1
-		}
-		m.viewport.SetContent(m.renderList())
-		m.syncViewportToCursor()
-		return m, nil
-	case "pgup", "b":
-		h := m.viewport.Height - m.viewport.Style.GetVerticalFrameSize()
-		if h <= 0 {
-			h = m.viewport.Height
-		}
-		if h <= 0 {
-			h = 1
-		}
-		if m.cursor > h {
-			m.cursor -= h
-		} else {
-			m.cursor = 0
-		}
-		m.viewport.SetContent(m.renderList())
-		m.syncViewportToCursor()
+	}
+	return kept
+}
+
+func (m StateModel) handleLoaded(msg stateLoadedMsg) (tea.Model, tea.Cmd) {
+	m.loading = false
+	if msg.err != nil {
+		m.loadErr = msg.err
+		m.shared.loadFailed = true
+		m.appendLog(strings.Split(strings.TrimRight(msg.err.Error(), "\n"), "\n")...)
+		m.appendLog("")
+		m.view.treeView.Refresh()
 		return m, nil
 	}
+	m.loadErr = nil
+	m.shared.loadFailed = false
+	firstLoad := !m.shared.loaded
+	m.appendLog("")
+	if firstLoad && m.view.outputPane.Visible() {
+		m.view.outputPane.SetVisible(false)
+		m.view.reflow()
+	}
+	m.shared.loaded = true
+	m.shared.version = msg.state.TerraformVersion
 
+	resources := filterStateResources(msg.state.Resources, m.args)
+
+	m.addrSet = make(map[string]bool, len(resources))
+	for _, r := range resources {
+		m.addrSet[r.Address] = true
+	}
+	for addr := range m.shared.marks {
+		if !m.addrSet[addr] {
+			delete(m.shared.marks, addr)
+		}
+	}
+
+	m.view.setStateResources(resources)
+	// `terraprism state show <address>` names one resource: open it.
+	if firstLoad && len(resources) == 1 {
+		m.view.treeView.State().SetCollapsed(resources[0].Address, false)
+		m.view.treeView.Refresh()
+	}
 	return m, nil
 }
 
-func (m *StateModel) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m StateModel) handleOpDone(msg stateOpDoneMsg) (tea.Model, tea.Cmd) {
+	m.running = false
+	m.runningCmd = ""
+	for _, step := range msg.result.Steps {
+		m.appendLog("$ " + step.CmdLine)
+		if out := strings.TrimRight(step.Output, "\n"); out != "" {
+			m.appendLog(strings.Split(out, "\n")...)
+		}
+	}
+	if msg.err != nil {
+		m.appendLog("error: " + msg.err.Error())
+	}
+	m.appendLog("")
+
+	if msg.err != nil {
+		m.setFlash(fmt.Sprintf("✗ %s failed: %v (o: output)", opVerb(msg.op), msg.err), true)
+	} else {
+		m.setFlash("✓ "+opPastTense(msg.op, len(msg.targets)), false)
+		for _, t := range msg.targets {
+			delete(m.shared.marks, t)
+		}
+		m.view.treeView.Refresh()
+	}
+
+	// Reload either way: a partial failure may still have changed state.
+	m.loading = true
+	m.appendLog("$ " + m.showCmdLine())
+	return m, tea.Batch(m.loadCmd(), m.spinner.Tick, m.flashClearCmd(msg.err != nil))
+}
+
+func (m *StateModel) appendLog(lines ...string) {
+	m.logLines = append(m.logLines, lines...)
+	m.view.planOutput = strings.Join(m.logLines, "\n")
+	m.view.outputPane.SetLines(m.logLines)
+}
+
+func (m *StateModel) setFlash(msg string, isErr bool) {
+	m.flashSeq++
+	m.flash = msg
+	m.flashErr = isErr
+}
+
+func (m StateModel) flashClearCmd(isErr bool) tea.Cmd {
+	d := 4 * time.Second
+	if isErr {
+		d = 12 * time.Second
+	}
+	seq := m.flashSeq
+	return tea.Tick(d, func(time.Time) tea.Msg { return stateFlashClearMsg{seq: seq} })
+}
+
+// treeOwnsKeys reports whether a picker or search box currently has
+// focus, in which case every key belongs to it.
+func (m StateModel) treeOwnsKeys() bool {
+	v := m.view
+	return v.filtering || v.sorting || v.treeView.SearchActive() ||
+		(v.outputPane.Visible() && v.outputPane.SearchActive())
+}
+
+func (m StateModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.moving {
+		return m.handleMoveKey(msg)
+	}
+	if m.treeOwnsKeys() {
+		return m.delegate(msg)
+	}
 	key := msg.String()
-	if key == "esc" {
-		m.confirmMode = ""
-		m.confirmTargets = nil
-		m.viewport.SetContent(m.renderList())
-		m.syncViewportToCursor()
-		return m, nil
-	}
-	if key == "y" {
-		var cmd tea.Cmd
-		switch m.confirmMode {
-		case "rm":
-			out, err := m.runStateRm(m.confirmTargets)
-			if err != nil {
-				// Use terraform output if available, else error
-				msg := strings.TrimSpace(out)
-				if msg == "" {
-					msg = err.Error()
-				}
-				m.flashMsg = "Error: " + msg
-			} else {
-				for _, addr := range m.confirmTargets {
-					delete(m.selected, addr)
-					delete(m.tainted, addr)
-				}
-				m.refreshAddresses()
-				m.flashMsg = fmt.Sprintf("Removed %d resource(s) from state", len(m.confirmTargets))
-			}
-		case "taint":
-			for _, addr := range m.confirmTargets {
-				_, err := m.runTaint(addr)
-				if err == nil {
-					m.tainted[addr] = true
-				}
-			}
-			m.refreshAddresses()
-			m.flashMsg = fmt.Sprintf("Tainted %d resource(s)", len(m.confirmTargets))
-		case "untaint":
-			for _, addr := range m.confirmTargets {
-				_, err := m.runUntaint(addr)
-				if err == nil {
-					delete(m.tainted, addr)
-				}
-			}
-			m.refreshAddresses()
-			m.flashMsg = fmt.Sprintf("Untainted %d resource(s)", len(m.confirmTargets))
-		}
-		m.confirmMode = ""
-		m.confirmTargets = nil
-		m.viewport.SetContent(m.renderList())
-		m.syncViewportToCursor()
-		if m.flashMsg != "" {
-			cmd = tea.Tick(3*time.Second, func(t time.Time) tea.Msg { return flashMsgClearMsg{} })
-		}
-		return m, cmd
-	}
-	// Any other key cancels
-	m.confirmMode = ""
-	m.confirmTargets = nil
-	m.viewport.SetContent(m.renderList())
-	m.syncViewportToCursor()
-	return m, nil
-}
 
-func (m *StateModel) handleDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.detailSearchInput.Focused() {
-		switch msg.String() {
-		case "esc":
-			m.detailSearchInput.Blur()
-			m.detailSearchQuery = ""
-			m.detailViewport.SetContent(m.renderDetailContent())
-			return m, nil
-		case "enter":
-			m.detailSearchInput.Blur()
-			m.detailSearchQuery = m.detailSearchInput.Value()
-			m.detailViewport.SetContent(m.renderDetailContent())
-			return m, nil
+	if m.showHelp {
+		switch key {
+		case "j", "down":
+			m.helpOffset++
+		case "k", "up":
+			m.helpOffset--
+		case "d", "pgdown", "ctrl+d":
+			m.helpOffset += m.view.height / 2
+		case "u", "pgup", "ctrl+u":
+			m.helpOffset -= m.view.height / 2
+		case "ctrl+c":
+			if !m.running {
+				return m, tea.Quit
+			}
+			m.showHelp = false
 		default:
-			var cmd tea.Cmd
-			m.detailSearchInput, cmd = m.detailSearchInput.Update(msg)
-			m.detailSearchQuery = m.detailSearchInput.Value()
-			m.detailViewport.SetContent(m.renderDetailContent())
-			return m, cmd
+			m.showHelp = false // any other key closes the key reference
 		}
+		return m, nil
 	}
-	switch msg.String() {
-	case "esc", "b":
-		m.showingDetail = false
-		m.detailContent = ""
-		m.detailBlocks = nil
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "/":
-		m.detailSearchInput.Focus()
-		return m, textinput.Blink
-	case "e":
-		for i := range m.detailBlocks {
-			m.detailExpanded[i] = true
+
+	if m.confirmOp != "" {
+		op, targets := m.confirmOp, m.confirmTargets
+		cmd := m.opCmd(op, targets)
+		m.runningCmd = describeOp(m.tfCmd, op, targets, m.confirmMoves)
+		m.confirmOp, m.confirmTargets, m.confirmMoves = "", nil, nil
+		if key != "y" {
+			m.runningCmd = ""
+			return m, nil // any other key cancels
 		}
-		m.detailViewport.SetContent(m.renderDetailContent())
+		m.running = true
+		m.flash = ""
+		return m, tea.Batch(cmd, m.spinner.Tick)
+	}
+
+	switch key {
+	case "?":
+		m.showHelp, m.helpOffset = true, 0
 		return m, nil
-	case "c":
-		for i := range m.detailBlocks {
-			m.detailExpanded[i] = false
+
+	case "q", "ctrl+c":
+		// A running state command holds the state lock; quitting would
+		// orphan it mid-write.
+		if m.running {
+			return m, nil
 		}
-		m.detailViewport.SetContent(m.renderDetailContent())
+		return m, tea.Quit
+
+	case " ":
+		if g := m.currentGroup(); g != nil {
+			m.toggleGroup(g)
+			return m, nil
+		}
+		if addr := m.currentAddress(); addr != "" {
+			if m.shared.marks[addr] {
+				delete(m.shared.marks, addr)
+			} else {
+				m.shared.marks[addr] = true
+			}
+			m.markAnchor = addr
+			m.view.treeView.Refresh() // the mark is drawn by RenderRow
+		}
 		return m, nil
-	case "j", "down":
-		m.detailViewport.ScrollDown(1)
+
+	// Ctrl+Space arrives as any of these depending on the terminal.
+	case "ctrl+@", "ctrl+space", "ctrl+ ":
+		m.markRange()
 		return m, nil
-	case "k", "up":
-		m.detailViewport.ScrollUp(1)
+
+	case "esc":
+		if len(m.shared.marks) > 0 {
+			for k := range m.shared.marks {
+				delete(m.shared.marks, k)
+			}
+			m.view.treeView.Refresh()
+			return m, nil
+		}
+		return m.delegate(msg)
+
+	case "]":
+		m.view.jumpGroup(1)
 		return m, nil
-	case "pgdown", " ":
-		m.detailViewport.PageDown()
+	case "[":
+		m.view.jumpGroup(-1)
 		return m, nil
-	case "pgup":
-		m.detailViewport.PageUp()
-		return m, nil
+
+	case "D":
+		return m.askConfirm(runner.StateOpRemove)
+	case "T":
+		return m.askConfirm(runner.StateOpTaint)
+	case "U":
+		return m.askConfirm(runner.StateOpUntaint)
+	case "M":
+		return m.startMove()
+
+	case "r":
+		if m.loading || m.running {
+			return m, nil
+		}
+		m.loading = true
+		m.appendLog("$ " + m.showCmdLine())
+		return m, tea.Batch(m.loadCmd(), m.spinner.Tick)
+
 	case "y":
-		if m.detailContent != "" {
-			m.detailCopyFeedback = "Copied!"
-			seq := osc52.New(m.detailContent)
-			if os.Getenv("TMUX") != "" {
-				seq = seq.Tmux()
-			}
-			fmt.Fprint(os.Stderr, seq)
-			return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg { return copyFeedbackClearMsg{} })
+		targets := m.targets()
+		if len(targets) == 0 {
+			return m, nil
 		}
-		return m, nil
+		copyToClipboard(strings.Join(targets, "\n"))
+		m.setFlash(fmt.Sprintf("✓ Copied %s", countNoun(len(targets), "address", "addresses")), false)
+		return m, m.flashClearCmd(false)
+
 	case "Y":
-		content := m.renderDetailContent()
-		lines := strings.Split(content, "\n")
-		idx := m.detailViewport.YOffset
-		if idx >= 0 && idx < len(lines) {
-			line := stripANSI(strings.TrimRight(lines[idx], "\r"))
-			if line != "" {
-				m.detailCopyFeedback = "Copied line!"
-				seq := osc52.New(line)
-				if os.Getenv("TMUX") != "" {
-					seq = seq.Tmux()
-				}
-				fmt.Fprint(os.Stderr, seq)
-				return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg { return copyFeedbackClearMsg{} })
-			}
+		r, ok := m.currentResource()
+		if !ok {
+			return m, nil
 		}
-		return m, nil
-	default:
-		var cmd tea.Cmd
-		m.detailViewport, cmd = m.detailViewport.Update(msg)
-		return m, cmd
+		b, err := json.MarshalIndent(resourceValues(r, m.view.revealSensitive), "", "  ")
+		if err != nil {
+			m.setFlash("✗ Copy failed: "+err.Error(), true)
+			return m, m.flashClearCmd(true)
+		}
+		copyToClipboard(string(b))
+		note := " (secrets redacted; x reveals)"
+		if m.view.revealSensitive {
+			note = " (including secrets)"
+		}
+		m.setFlash("✓ Copied "+r.Address+" as JSON"+note, false)
+		return m, m.flashClearCmd(false)
 	}
+
+	return m.delegate(msg)
 }
 
-func (m *StateModel) handleSortKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc":
-		m.sorting = false
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "enter", " ":
-		m.sortOrder = stateSortOptions[m.sortCursor]
-		m.sorting = false
-		m.performSearch()
-		m.clampCursor()
-		m.viewport.SetContent(m.renderList())
-		return m, nil
-	case "up", "k":
-		if m.sortCursor > 0 {
-			m.sortCursor--
+// markRange marks every displayed resource between the mark anchor (the
+// last one toggled with space) and the cursor, inclusive, in on-screen
+// order. With no anchor on screen, it marks just the cursor's resource
+// and makes it the anchor.
+func (m *StateModel) markRange() {
+	cur := m.currentAddress()
+	if cur == "" {
+		return
+	}
+	var order []string
+	for _, r := range m.view.treeView.State().Rows() {
+		if info, ok := r.Payload.(rowInfo); ok && info.kind == rowResource {
+			order = append(order, r.ID)
 		}
-		return m, nil
-	case "down", "j":
-		if m.sortCursor < len(stateSortOptions)-1 {
-			m.sortCursor++
+	}
+	anchorIdx, curIdx := -1, -1
+	for i, a := range order {
+		if a == m.markAnchor {
+			anchorIdx = i
 		}
+		if a == cur {
+			curIdx = i
+		}
+	}
+	if anchorIdx < 0 {
+		anchorIdx = curIdx
+		m.markAnchor = cur
+	}
+	lo, hi := anchorIdx, curIdx
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	for _, a := range order[lo : hi+1] {
+		m.shared.marks[a] = true
+	}
+	m.view.treeView.Refresh()
+}
+
+// askConfirm opens the confirmation prompt for op on the current
+// targets, after dropping targets the op can't apply to.
+func (m StateModel) askConfirm(op runner.StateOp) (tea.Model, tea.Cmd) {
+	if m.loading || m.running || !m.shared.loaded {
 		return m, nil
 	}
+	targets := m.targets()
+	byAddr := m.resourcesByAddress()
+	var eligible []string
+	for _, t := range targets {
+		r := byAddr[t]
+		switch op {
+		case runner.StateOpTaint:
+			if r.IsDataSource || r.Tainted {
+				continue
+			}
+		case runner.StateOpUntaint:
+			if !r.Tainted {
+				continue
+			}
+		}
+		eligible = append(eligible, t)
+	}
+	if len(eligible) == 0 {
+		var why string
+		switch op {
+		case runner.StateOpTaint:
+			why = "Nothing to taint: already tainted, or a data source"
+		case runner.StateOpUntaint:
+			why = "Nothing to untaint: not tainted"
+		default:
+			why = "Nothing selected"
+		}
+		m.setFlash(why, false)
+		return m, m.flashClearCmd(false)
+	}
+	m.confirmOp = op
+	m.confirmTargets = eligible
 	return m, nil
 }
 
-// parseBlockAddress extracts the resource address from a block header (first line).
-// Handles "# addr", "# addr: (tainted)", "# addr (error: ...)".
-func parseBlockAddress(block string) string {
-	idx := strings.Index(block, "\n")
-	header := block
-	if idx > 0 {
-		header = block[:idx]
+// currentGroup returns the type group whose header the cursor is on, or
+// nil.
+func (m StateModel) currentGroup() *stateGroup {
+	idx := m.view.treeView.State().SelectedIndex()
+	rows := m.view.treeView.State().Rows()
+	if idx < 0 || idx >= len(rows) {
+		return nil
 	}
-	header = strings.TrimPrefix(strings.TrimSpace(header), "# ")
-	for _, sep := range []string{": (tainted)", ": (error:", " (error:"} {
-		if i := strings.Index(header, sep); i > 0 {
-			return strings.TrimSpace(header[:i])
-		}
+	if info, ok := rows[idx].Payload.(rowInfo); ok && info.kind == rowStateGroup {
+		return info.group
 	}
-	if i := strings.Index(header, ": "); i > 0 {
-		return strings.TrimSpace(header[:i])
-	}
-	return strings.TrimSpace(header)
+	return nil
 }
 
-// parseDetailBlocks splits state show output into collapsible blocks (split on # header lines)
-func parseDetailBlocks(content string) []string {
-	var blocks []string
-	parts := strings.Split(content, "\n# ")
-	for i, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+// toggleGroup selects every resource in g, or unselects them all when
+// they're all already selected.
+func (m *StateModel) toggleGroup(g *stateGroup) {
+	all := true
+	for _, a := range g.addresses {
+		if !m.shared.marks[a] {
+			all = false
+			break
 		}
-		if i > 0 {
-			p = "# " + p
-		}
-		blocks = append(blocks, p)
 	}
-	return blocks
+	for _, a := range g.addresses {
+		if all {
+			delete(m.shared.marks, a)
+		} else {
+			m.shared.marks[a] = true
+		}
+	}
+	m.view.treeView.Refresh()
 }
 
-func (m *StateModel) visibleDetailBlockIndices() []int {
-	query := strings.ToLower(strings.TrimSpace(m.detailSearchQuery))
-	var indices []int
-	for i, block := range m.detailBlocks {
-		if query == "" || strings.Contains(strings.ToLower(block), query) {
-			indices = append(indices, i)
-		}
+// currentAddress returns the address of the resource the cursor is on
+// (or inside), or "" when there is none.
+func (m StateModel) currentAddress() string {
+	id, ok := m.view.treeView.State().SelectedID()
+	if !ok {
+		return ""
 	}
-	return indices
+	return resolveResourceAddress(id, m.addrSet)
 }
 
-// detailLinesForBlock returns the lines to show for a block; when searching, filters to matching lines (header always shown)
-func (m *StateModel) detailLinesForBlock(block string, blockIdx int, query string) []string {
-	lines := strings.Split(block, "\n")
-	if query == "" || len(lines) == 0 {
-		return lines
+// resolveResourceAddress maps a tree row ID back to the resource it
+// belongs to. Attribute row IDs are "<address>#<path>...", but an
+// address can itself contain '#' (inside a for_each key), so the
+// address is the longest '#'-delimited prefix that's a known address,
+// not simply everything before the first '#'.
+func resolveResourceAddress(id string, addrSet map[string]bool) string {
+	if addrSet[id] {
+		return id
 	}
-	q := strings.ToLower(query)
-	// Always include header (first line)
-	out := []string{lines[0]}
-	for _, line := range lines[1:] {
-		if strings.Contains(strings.ToLower(line), q) {
-			out = append(out, line)
+	best := ""
+	for i := 0; i < len(id); i++ {
+		if id[i] == '#' && addrSet[id[:i]] {
+			best = id[:i]
 		}
 	}
-	if len(out) == 1 {
-		return lines // show all if no body line matches
+	return best
+}
+
+func (m StateModel) currentResource() (tfplan.Resource, bool) {
+	addr := m.currentAddress()
+	if addr == "" {
+		return tfplan.Resource{}, false
+	}
+	r, ok := m.resourcesByAddress()[addr]
+	return r, ok
+}
+
+func (m StateModel) resourcesByAddress() map[string]tfplan.Resource {
+	out := make(map[string]tfplan.Resource, len(m.view.plan.Resources))
+	for _, r := range m.view.plan.Resources {
+		out[r.Address] = r
 	}
 	return out
 }
 
-func (m *StateModel) renderDetailContent() string {
-	var b strings.Builder
-	query := strings.ToLower(strings.TrimSpace(m.detailSearchQuery))
-	visible := m.visibleDetailBlockIndices()
-	for _, bi := range visible {
-		block := m.detailBlocks[bi]
-		expanded := m.detailExpanded[bi]
-		lines := m.detailLinesForBlock(block, bi, query)
-		header := ""
-		if len(lines) > 0 {
-			header = lines[0]
+// targets returns the marked addresses in state order, or the resource
+// under the cursor when nothing is marked.
+func (m StateModel) targets() []string {
+	if len(m.shared.marks) > 0 {
+		var out []string
+		for _, r := range m.view.plan.Resources {
+			if m.shared.marks[r.Address] {
+				out = append(out, r.Address)
+			}
 		}
-		symbol := "▼ "
-		if !expanded {
-			symbol = "▶ "
+		return out
+	}
+	if addr := m.currentAddress(); addr != "" {
+		return []string{addr}
+	}
+	return nil
+}
+
+func (m StateModel) showCmdLine() string {
+	return strings.Join(append([]string{string(m.tfCmd)}, runner.ShowStateArgs(m.args)...), " ")
+}
+
+// View renders the explorer.
+func (m StateModel) View() string {
+	if m.showHelp && m.view.ready {
+		return stateHelpScreen(m.view.width, m.view.height, m.helpOffset)
+	}
+	v := m.view
+	v.stateStatus = m.statusLine()
+	if m.moving {
+		v.stateFooter = "enter: continue (you'll confirm next) • esc: cancel • ctrl+u: clear"
+	}
+	return v.View()
+}
+
+// statusLine renders the one-line status shown under the summary.
+func (m StateModel) statusLine() string {
+	width := m.view.bannerWidth()
+	banner := func(bg lipgloss.TerminalColor, msg string) string {
+		return lipgloss.NewStyle().
+			Background(bg).
+			Foreground(textColor).
+			Bold(true).
+			Padding(0, 2).
+			Width(width).
+			Render(truncateRunes(msg, width-4))
+	}
+
+	switch {
+	case m.moving:
+		return banner(updateColor, m.movePrompt()+" "+m.moveInput.View())
+	case m.confirmOp == runner.StateOpMove:
+		return banner(destroyColor, moveConfirmText(m.confirmMoves))
+	case m.confirmOp != "":
+		return banner(destroyColor, confirmText(m.confirmOp, m.confirmTargets))
+	case m.running:
+		return banner(updateColor, m.spinner.View()+"Running "+m.runningCmd+" (quit disabled until it finishes)")
+	case m.loading:
+		return banner(updateColor, m.spinner.View()+"Running "+m.showCmdLine()+" (reading state)")
+	case m.flash != "":
+		bg := createColor
+		if m.flashErr {
+			bg = destroyColor
 		}
-		taintedBadge := ""
-		if strings.Contains(block, "(tainted)") {
-			taintedBadge = lipgloss.NewStyle().Foreground(updateColor).Bold(true).Render("⊗ ")
-		}
-		headerStyle := lipgloss.NewStyle().Foreground(headerColor).Bold(true)
-		b.WriteString(mutedColor.Render(symbol))
-		b.WriteString(taintedBadge)
-		b.WriteString(headerStyle.Render(header))
-		b.WriteString("\n")
-		if expanded && len(lines) > 1 {
-			for _, line := range lines[1:] {
-				colored := colorizeStateShowLine(line)
-				b.WriteString(colored)
-				b.WriteString("\n")
+		return banner(bg, m.flash)
+	case m.loadErr != nil:
+		return banner(destroyColor, "✗ Couldn't read state: "+firstLine(m.loadErr)+" • r: retry • o: details • q: quit")
+	}
+	return ""
+}
+
+// firstLine returns the most informative single line of err: the first
+// line of terraform's own stderr when there is one (that's where the
+// actual reason is, e.g. "Error: Backend initialization required"),
+// otherwise the error's first line.
+func firstLine(err error) string {
+	var showErr *runner.ShowError
+	if errors.As(err, &showErr) {
+		for _, l := range strings.Split(string(showErr.Stderr), "\n") {
+			if l = strings.TrimSpace(l); l != "" {
+				return l
 			}
 		}
 	}
-	return b.String()
+	return strings.SplitN(strings.TrimSpace(err.Error()), "\n", 2)[0]
 }
 
-func colorizeStateShowLine(line string) string {
-	trimmed := strings.TrimLeft(line, " \t")
-	indent := line[:len(line)-len(trimmed)]
+func confirmText(op runner.StateOp, targets []string) string {
+	what := countNoun(len(targets), "resource", "resources")
+	list := strings.Join(targets, ", ")
+	if len(targets) > 3 {
+		list = strings.Join(targets[:2], ", ") + fmt.Sprintf(", +%d more", len(targets)-2)
+	}
+	var action string
+	switch op {
+	case runner.StateOpRemove:
+		action = fmt.Sprintf("⚠ Remove %s from state (real infrastructure is NOT destroyed)", what)
+	case runner.StateOpTaint:
+		action = fmt.Sprintf("⚠ Taint %s (forces replacement on next apply)", what)
+	case runner.StateOpUntaint:
+		action = fmt.Sprintf("Untaint %s", what)
+	}
+	return action + ": " + list + " — press 'y' to confirm, any other key to cancel"
+}
+
+func describeOp(tfCmd runner.TFCommand, op runner.StateOp, targets []string, moves []runner.StateMove) string {
+	switch op {
+	case runner.StateOpMove:
+		if len(moves) == 0 {
+			return fmt.Sprintf("%s state mv", tfCmd)
+		}
+		line := fmt.Sprintf("%s state mv %s %s", tfCmd, moves[0].From, moves[0].To)
+		if len(moves) > 1 {
+			line += fmt.Sprintf(" (+%d more)", len(moves)-1)
+		}
+		return line
+	case runner.StateOpRemove:
+		return fmt.Sprintf("%s state rm %s", tfCmd, strings.Join(targets, " "))
+	}
+	return fmt.Sprintf("%s %s %s", tfCmd, op, strings.Join(targets, " "))
+}
+
+func opVerb(op runner.StateOp) string {
+	switch op {
+	case runner.StateOpRemove:
+		return "state rm"
+	case runner.StateOpMove:
+		return "state mv"
+	}
+	return string(op)
+}
+
+func opPastTense(op runner.StateOp, n int) string {
+	what := countNoun(n, "resource", "resources")
+	switch op {
+	case runner.StateOpRemove:
+		return "Removed " + what + " from state"
+	case runner.StateOpTaint:
+		return "Tainted " + what
+	case runner.StateOpMove:
+		return "Moved " + what + " in state (update the configuration to match, or add a moved block)"
+	default:
+		return "Untainted " + what
+	}
+}
+
+func countNoun(n int, singular, plural string) string {
+	if n == 1 {
+		return "1 " + singular
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+// truncateRunes shortens s to at most width runes, ending in "…" when cut.
+func truncateRunes(s string, width int) string {
+	if width <= 0 || utf8.RuneCountInString(s) <= width {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:width-1]) + "…"
+}
+
+// copyToClipboard copies text via an OSC 52 escape sequence, which works
+// over SSH and inside tmux, written to stderr so it doesn't interleave
+// with Bubble Tea's own stdout rendering.
+func copyToClipboard(text string) {
+	seq := osc52.New(text)
+	if os.Getenv("TMUX") != "" {
+		seq = seq.Tmux()
+	}
+	fmt.Fprint(os.Stderr, seq)
+}
+
+// resourceValues rebuilds r's attribute values as plain JSON-encodable
+// data, for copying. Sensitive values are replaced with a placeholder
+// unless reveal is set.
+func resourceValues(r tfplan.Resource, reveal bool) map[string]any {
+	out := make(map[string]any, len(r.Attributes))
+	for _, a := range r.Attributes {
+		out[a.Name] = attributeValue(a, reveal)
+	}
+	return out
+}
+
+func attributeValue(a tfplan.Attribute, reveal bool) any {
+	if a.Sensitive {
+		if !reveal {
+			return "(sensitive value)"
+		}
+		return a.New
+	}
 	switch {
-	case strings.HasPrefix(trimmed, "="):
-		return indent + mutedColor.Render(trimmed)
-	case strings.Contains(trimmed, " = "):
-		idx := strings.Index(trimmed, " = ")
-		name := trimmed[:idx]
-		value := trimmed[idx+3:]
-		return indent + attrNameStyle.Render(name) + " = " + lipgloss.NewStyle().Foreground(createColor).Render(value)
+	case a.Kind == tfplan.KindMap && len(a.Children) > 0:
+		m := make(map[string]any, len(a.Children))
+		for _, c := range a.Children {
+			m[c.Name] = attributeValue(c, reveal)
+		}
+		return m
+	case a.Kind == tfplan.KindList && len(a.Children) > 0:
+		l := make([]any, len(a.Children))
+		for i, c := range a.Children {
+			l[i] = attributeValue(c, reveal)
+		}
+		return l
+	case a.Kind == tfplan.KindMap && a.New == nil:
+		return map[string]any{}
+	case a.Kind == tfplan.KindList && a.New == nil:
+		return []any{}
+	}
+	return a.New
+}
+
+// --- state-mode rendering on the shared tree Model ---
+
+// stateValueStyle picks a state value's color by type.
+func stateValueStyle(v any) fastStyle {
+	switch v.(type) {
+	case nil:
+		return fastMuted
 	default:
-		return indent + lipgloss.NewStyle().Foreground(textColor).Render(trimmed)
+		// One color for every value: color on a state row means its
+		// type group or a pending replace/destroy, so coloring values by
+		// type (numbers vs text) only muddied that.
+		return fastStateString
 	}
 }
 
-func stateSortLabel(opt StateSortOrder) string {
-	switch opt {
-	case StateSortDefault:
-		return "default (list order)"
-	case StateSortByAddress:
-		return "by address"
-	case StateSortByType:
-		return "by type"
-	case StateSortByModuleDepth:
-		return "by module depth"
+// renderStateKeyValue renders "name = value" for a state attribute,
+// colored by type rather than by diff action.
+func renderStateKeyValue(attr tfplan.Attribute, keyed bool) string {
+	var value string
+	if attr.Sensitive {
+		value = fastSensitive.Render("(sensitive value)")
+	} else {
+		// attributeValue turns an empty map/list (Kind set, New nil, no
+		// Children) back into {} / [], so it doesn't read as null.
+		v := attributeValue(attr, false)
+		value = stateValueStyle(v).Render(renderScalarText(v))
+	}
+	if !keyed {
+		return value
+	}
+	return fastAttrName.Render(attr.Name) + " = " + value
+}
+
+// stateResourceID returns r's "id" attribute value, if it has a
+// non-sensitive string one.
+func stateResourceID(r tfplan.Resource) string {
+	for _, a := range r.Attributes {
+		if a.Name == "id" && !a.Sensitive {
+			if s, ok := a.New.(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// stateRowLook is how a state resource's row is drawn, borrowed from
+// the plan view's action palette so both views read the same way:
+// data sources use the read color/symbol, a tainted resource the
+// replace ones (the next apply replaces it), a deposed object the
+// destroy ones (the next apply destroys it). An ordinary managed
+// resource has nothing pending, so it's drawn plain bold.
+type stateRowLook struct {
+	symbol, plainSymbol string
+	render              func(string) string // the address style
+	color               lipgloss.TerminalColor
+	desc                string
+}
+
+func stateLook(r tfplan.Resource) stateRowLook {
+	switch {
+	case r.DeposedKey != "":
+		return stateRowLook{destroySymbol, "-", func(x string) string { return resourceDestroyStyle.Render(x) }, destroyColor, "deposed object " + r.DeposedKey + ", will be destroyed on next apply"}
+	case r.Tainted:
+		return stateRowLook{replaceSymbol, "±", func(x string) string { return resourceReplaceStyle.Render(x) }, replaceColor, "tainted, will be replaced on next apply"}
+	case r.IsDataSource:
+		return stateRowLook{readSymbol, "≤", func(x string) string { return resourceReadStyle.Render(x) }, readColor, ""}
 	default:
-		return string(opt)
+		return stateRowLook{fastMuted.Render("•"), "•", func(x string) string { return lipgloss.NewStyle().Bold(true).Foreground(textColor).Render(x) }, textColor, ""}
 	}
 }
 
-func (m *StateModel) renderList() string {
+// renderStateResourceLine renders a resource's row in state mode, laid
+// out like the plan view's resource rows: fold indicator, selection
+// mark, status symbol, address in the status color, then a muted
+// description and the resource's id.
+func (m Model) renderStateResourceLine(r tfplan.Resource, g *stateGroup, depth int, expanded, selected bool, width int, searchQuery string) string {
+	indicator, plainIndicator := collapsedIndicator, "▶"
+	if expanded {
+		indicator, plainIndicator = expandedIndicator, "▼"
+	}
+	marked := m.stateShared != nil && m.stateShared.marks[r.Address]
+	mark, plainMark := " ", " "
+	if marked {
+		mark, plainMark = fastCreate.Render("●"), "●"
+	}
+	look := stateLook(r)
+	// Inside a type group the resource takes its group's color, so a
+	// group reads as one block; tainted/deposed keep their warning look.
+	if g != nil && !r.Tainted && r.DeposedKey == "" {
+		look.render, look.color = g.bold.Render, g.color
+		look.symbol = g.plain.Render(look.plainSymbol)
+	}
+	indent := strings.Repeat("  ", depth)
+
+	terms := strings.Fields(strings.ToLower(searchQuery))
+	tail := ""
+	if look.desc != "" {
+		tail = " " + look.desc
+	}
+	if id := truncateRunes(escapeControlChars(stateResourceID(r)), 48); id != "" {
+		tail += "  " + id
+	}
+	// When the search matched a value rather than the address, show
+	// which one, so the row explains why it's in the results.
+	hit, hitTerms := searchHitOutsideAddress(r, terms)
+	if hit != "" {
+		tail = "  " + hit
+	}
+	// The row is declared one line tall: a newline or terminal escape in
+	// an id or matched value would break the layout, so show it escaped.
+	tail = escapeControlChars(tail)
+
+	if selected {
+		line := indent + plainIndicator + " " + plainMark + " " + look.plainSymbol + " " + r.Address + tail
+		if pad := width - utf8.RuneCountInString(line); width > 0 && pad > 0 {
+			line += strings.Repeat(" ", pad)
+		}
+		return lipgloss.NewStyle().Background(selectedBg).Foreground(look.color).Bold(true).Render(line)
+	}
+
+	address := look.render(r.Address)
+	if len(terms) > 0 {
+		address = highlightTerms(r.Address, terms, look.render)
+	}
+	line := indent + indicator + " " + mark + " " + look.symbol + " " + address
+	if hit != "" {
+		return line + highlightTerms(tail, hitTerms, fastMuted.Render)
+	}
+	return line + fastMuted.Render(tail)
+}
+
+// escapeControlChars replaces control characters (newlines, tabs, ESC,
+// ...) with their Go escape sequences, e.g. "\n" or "\x1b", leaving
+// everything else as is.
+func escapeControlChars(s string) string {
+	if strings.IndexFunc(s, unicode.IsControl) < 0 {
+		return s
+	}
 	var b strings.Builder
-	displayed := m.displayedAddresses()
-	if len(displayed) == 0 {
-		if m.searchQuery != "" {
-			b.WriteString(mutedColor.Render("  No resources match search"))
-		} else {
-			b.WriteString(mutedColor.Render("  No resources in state"))
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+			continue
 		}
-		b.WriteString("\n")
-		return b.String()
-	}
-	for i, addr := range displayed {
-		marker := "  "
-		if m.selected[addr] {
-			marker = "● "
-		}
-		taintBadge := ""
-		if m.tainted[addr] {
-			taintBadge = lipgloss.NewStyle().Foreground(updateColor).Bold(true).Render(" ⊗")
-		}
-		addrStyle := stateAddressStyle(addr)
-		line := marker + addr + taintBadge
-		if i == m.cursor {
-			addrStyle = addrStyle.Background(selectedBg).Bold(true)
-		}
-		b.WriteString(addrStyle.Render(line))
-		b.WriteString("\n")
+		b.WriteRune(r)
 	}
 	return b.String()
 }
 
-func (m StateModel) View() string {
-	if !m.ready {
-		return "Loading..."
+// searchHitOutsideAddress returns "<attr>: <snippet>" for the first
+// searchable attribute value holding a query term the address doesn't,
+// plus the terms found in it -- or "" when the address explains the
+// match on its own.
+func searchHitOutsideAddress(r tfplan.Resource, terms []string) (string, []string) {
+	if len(terms) == 0 {
+		return "", nil
 	}
-	if m.showingDetail {
-		return m.viewDetail()
-	}
-	if m.confirmMode != "" {
-		return m.viewWithConfirmation()
-	}
-	if m.sorting {
-		return m.viewSortPicker()
-	}
-
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("🔺 Terra-Prism - State Viewer"))
-	b.WriteString("\n")
-	b.WriteString(summaryStyle.Render(fmt.Sprintf("  %d resources in state", len(m.addresses))))
-	b.WriteString("\n\n")
-
-	if m.searching {
-		b.WriteString(searchStyle.Render("Search: "))
-		b.WriteString(m.searchInput.View())
-		b.WriteString("\n\n")
-	} else if m.searchQuery != "" {
-		b.WriteString(searchStyle.Render(fmt.Sprintf("Search: %q (%d/%d)", m.searchQuery, m.currentMatch+1, len(m.searchMatches))))
-		b.WriteString("\n\n")
-	}
-
-	if m.sortOrder != StateSortDefault && m.sortOrder != "" {
-		b.WriteString(searchStyle.Render(fmt.Sprintf("Sort: %s • f: change", stateSortLabel(m.sortOrder))))
-		b.WriteString("\n\n")
-	}
-
-	b.WriteString(m.viewport.View())
-	b.WriteString("\n")
-	help := "j/k: navigate • g/G: first/last • pgup/pgdn: page • Space: select • Ctrl+Space: range • Enter: show • t: taint • u: untaint • d/x: rm • /: search • f: sort • Esc: clear • q: quit"
-	if m.flashMsg != "" {
-		flashStyle := lipgloss.NewStyle().Foreground(createColor).Bold(true)
-		help = flashStyle.Render("✓ "+m.flashMsg) + "  " + helpStyle.Render(help)
-	} else {
-		help = helpStyle.Render(help)
-	}
-	b.WriteString(help)
-	return appStyle.Render(b.String())
-}
-
-func (m StateModel) viewDetail() string {
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("🔺 Terra-Prism - State Details"))
-	b.WriteString("\n")
-	if m.detailLoading {
-		b.WriteString(mutedColor.Render("  Loading..."))
-		b.WriteString("\n\n")
-	} else {
-		if m.detailSearchInput.Focused() {
-			b.WriteString(searchStyle.Render("Search: "))
-			b.WriteString(m.detailSearchInput.View())
-			b.WriteString("\n\n")
-		} else if m.detailSearchQuery != "" {
-			b.WriteString(searchStyle.Render(fmt.Sprintf("Search: %q", m.detailSearchQuery)))
-			b.WriteString("\n\n")
+	addr := strings.ToLower(r.Address)
+	var missing []string
+	for _, t := range terms {
+		if !strings.Contains(addr, t) {
+			missing = append(missing, t)
 		}
-		b.WriteString(m.detailViewport.View())
 	}
-	b.WriteString("\n")
-	help := "Esc/b: back • /: search • e/c: expand/collapse • j/k: scroll • y: copy all • Y: copy line"
-	if m.detailCopyFeedback != "" {
-		help = m.detailCopyFeedback + " • " + help
+	if len(missing) == 0 {
+		return "", nil
 	}
-	if m.flashMsg != "" {
-		flashStyle := lipgloss.NewStyle().Foreground(createColor).Bold(true)
-		help = flashStyle.Render("✓ "+m.flashMsg) + "  " + help
+	for _, a := range r.Attributes {
+		if !stateSearchAttrs[a.Name] || a.Sensitive {
+			continue
+		}
+		v, ok := a.New.(string)
+		if !ok {
+			continue
+		}
+		lv := strings.ToLower(v)
+		var found []string
+		for _, t := range missing {
+			if strings.Contains(lv, t) {
+				found = append(found, t)
+			}
+		}
+		if len(found) == 0 {
+			continue
+		}
+		return a.Name + ": " + snippetAround(v, strings.Index(lv, found[0]), 56), found
 	}
-	b.WriteString(helpStyle.Render(help))
-	return appStyle.Render(b.String())
+	return "", nil
 }
 
-func (m StateModel) viewWithConfirmation() string {
-	var msg string
-	switch m.confirmMode {
-	case "rm":
-		msg = fmt.Sprintf("Remove %d resource(s) from state? (y/N)", len(m.confirmTargets))
-	case "taint":
-		msg = fmt.Sprintf("Taint %d resource(s)? (y/N)", len(m.confirmTargets))
-	case "untaint":
-		msg = fmt.Sprintf("Untaint %d resource(s)? (y/N)", len(m.confirmTargets))
+// snippetAround returns at most width runes of s around byte offset at,
+// with "…" marking cut ends.
+func snippetAround(s string, at, width int) string {
+	r := []rune(s)
+	if len(r) <= width {
+		return s
+	}
+	pos := utf8.RuneCountInString(s[:at])
+	start := pos - width/3
+	if start < 0 {
+		start = 0
+	}
+	end := start + width
+	if end > len(r) {
+		end, start = len(r), len(r)-width
+	}
+	out := string(r[start:end])
+	if start > 0 {
+		out = "…" + out
+	}
+	if end < len(r) {
+		out += "…"
+	}
+	return out
+}
+
+// highlightTerms renders text with every case-insensitive occurrence of
+// each term in matchStyle, and the rest through base.
+func highlightTerms(text string, terms []string, base func(string) string) string {
+	lower := strings.ToLower(text)
+	if len(lower) != len(text) { // lower-casing changed byte offsets
+		return base(text)
+	}
+	hit := make([]bool, len(text))
+	for _, t := range terms {
+		if t == "" {
+			continue
+		}
+		for from := 0; ; {
+			i := strings.Index(lower[from:], t)
+			if i < 0 {
+				break
+			}
+			for j := from + i; j < from+i+len(t); j++ {
+				hit[j] = true
+			}
+			from += i + len(t)
+		}
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		j := i
+		for j < len(text) && hit[j] == hit[i] {
+			j++
+		}
+		if hit[i] {
+			b.WriteString(matchStyle.Render(text[i:j]))
+		} else {
+			b.WriteString(base(text[i:j]))
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// viewStateHeader renders the state-mode title, summary, and status
+// banner, matching the plan view's header: the summary uses the plan's
+// "N to add, N to change" style, and the banner the plan/apply banners.
+// The banner line is always reserved, so the layout never jumps.
+func (m Model) viewStateHeader() string {
+	var b strings.Builder
+	b.WriteString(headerStyle.Render("🔺 Terra-Prism - State Explorer"))
+	b.WriteString("\n")
+
+	num := func(n int, c lipgloss.TerminalColor) string {
+		return lipgloss.NewStyle().Foreground(c).Render(fmt.Sprintf("%d", n))
+	}
+	st := tfplan.State{Resources: m.plan.Resources}
+	parts := []string{num(len(st.Resources), textColor) + " resources"}
+	if n := st.DataSourceCount(); n > 0 {
+		parts = append(parts, num(n, readColor)+" data sources")
+	}
+	if n := st.ModuleCount(); n > 0 {
+		parts = append(parts, num(n, textColor)+" modules")
+	}
+	if n := st.TaintedCount(); n > 0 {
+		parts = append(parts, num(n, replaceColor)+" tainted")
+	}
+	if m.stateShared != nil {
+		if n := len(m.stateShared.marks); n > 0 {
+			parts = append(parts, num(n, createColor)+" selected")
+		}
+	}
+	summary := "  " + strings.Join(parts, ", ")
+	if m.stateShared != nil && m.stateShared.version != "" {
+		summary += fastMuted.Render("   (written by v" + m.stateShared.version + ")")
+	}
+	b.WriteString(summaryStyle.Render(summary))
+	b.WriteString("\n")
+	b.WriteString(m.stateStatus)
+	b.WriteString("\n\n")
+	return b.String()
+}
+
+// viewStateHelpFooter returns the state-mode key help: the most-used
+// keys spelled out in plain words, dropping the least important ones
+// (rather than abbreviating) when the terminal is narrow. The full
+// reference, navigation keys included, is one '?' away.
+func (m Model) viewStateHelpFooter(maxWidth int, _ string) string {
+	if m.stateFooter != "" {
+		return m.stateFooter
+	}
+	selected := 0
+	if m.stateShared != nil {
+		selected = len(m.stateShared.marks)
+	}
+	prefix := ""
+	if selected > 0 {
+		prefix = fmt.Sprintf("%d selected (esc: clear) • ", selected)
+	}
+
+	// In priority order; each tier drops entries from the end of the
+	// previous one, but no entry is ever shortened into jargon.
+	tiers := [][]string{
+		{"space: select", "ctrl+space: select range", "D: remove from state", "M: move/rename", "T: taint (replace on next apply)", "U: untaint", "y: copy address", "/: search", "f: filter", "?: all keys", "q: quit"},
+		{"space: select", "D: remove from state", "M: move/rename", "T: taint", "U: untaint", "/: search", "?: all keys", "q: quit"},
+		{"space: select", "D: remove from state", "T: taint", "U: untaint", "?: all keys", "q: quit"},
+		{"space: select", "D: remove", "T: taint", "U: untaint", "?: all keys"},
+		{"?: all keys", "q: quit"},
+	}
+	for _, t := range tiers {
+		if line := prefix + strings.Join(t, " • "); lipgloss.Width(line) <= maxWidth {
+			return line
+		}
+	}
+	return "?: all keys"
+}
+
+// stateHelpEntry is one row of the '?' key reference.
+type stateHelpEntry struct {
+	keys, does string
+	warn       bool // the action changes state: drawn in the destroy color
+	// styled, when set, replaces keys as drawn (a legend sample in its
+	// real colors); keys is still used for its width.
+	styled func() string
+}
+
+// stateHelpSections is the '?' key reference, grouped by task.
+var stateHelpSections = []struct {
+	title   string
+	entries []stateHelpEntry
+}{
+	{"Move around", []stateHelpEntry{
+		{keys: "↑ ↓  or  j k", does: "move up / down one row"},
+		{keys: "d u", does: "move half a page down / up"},
+		{keys: "gg  G", does: "jump to the top / bottom"},
+		{keys: "→ l   ← h", does: "expand / collapse the row under the cursor"},
+		{keys: "enter", does: "toggle expand / collapse"},
+		{keys: "e  c", does: "expand / collapse everything under the cursor"},
+		{keys: "E  C", does: "expand / collapse everything (C folds every group)"},
+		{keys: "H  L", does: "scroll long lines left / right"},
+	}},
+	{"Find", []stateHelpEntry{
+		{keys: "/", does: "search addresses and ids (id, arn, name, ...); enter to apply"},
+		{keys: "n  N", does: "next / previous match"},
+		{keys: "[  ]", does: "jump to the previous / next resource type group"},
+		{keys: "f", does: "show only managed resources, data sources, tainted or deposed"},
+		{keys: "s", does: "change the sort order (within each group)"},
+	}},
+	{"Select resources", []stateHelpEntry{
+		{keys: "space", does: "select / unselect the resource under the cursor (on a group header: the whole group)"},
+		{keys: "ctrl+space", does: "select every resource from the last selected one to the cursor"},
+		{keys: "esc", does: "clear the selection, then the filter, then the search"},
+	}},
+	{"Change state  (acts on the selection, or the resource under the cursor; asks to confirm first)", []stateHelpEntry{
+		{keys: "D", does: "remove from state (state rm): terraform forgets it; the real infrastructure is NOT destroyed", warn: true},
+		{keys: "M", does: "move / rename in state (state mv): one resource to a new address, or a selection into a module", warn: true},
+		{keys: "T", does: "taint: the next apply destroys and re-creates it", warn: true},
+		{keys: "U", does: "untaint: undo a taint, so the next apply leaves it alone", warn: true},
+	}},
+	{"What the colors and symbols mean", []stateHelpEntry{
+		{keys: "▼ aws_iam_role (30)", does: "a resource type group; each group has its own color, repeating, so groups read as blocks", styled: func() string {
+			return expandedIndicator + " " + lipgloss.NewStyle().Bold(true).Foreground(headerColor).Render("aws_iam_role") + fastMuted.Render(" (30)")
+		}},
+		{keys: "• address", does: "a resource terraform manages, with nothing pending", styled: func() string {
+			return lipgloss.NewStyle().Foreground(headerColor).Render("•") + " " + lipgloss.NewStyle().Bold(true).Foreground(headerColor).Render("address")
+		}},
+		{keys: "≤ address", does: "a data source: read on every plan, never changed by apply", styled: func() string {
+			return lipgloss.NewStyle().Foreground(readColor).Render("≤") + " " + lipgloss.NewStyle().Bold(true).Foreground(readColor).Render("address")
+		}},
+		{keys: "± address", does: "tainted: the next apply replaces it (in any group)", styled: func() string { return replaceSymbol + " " + resourceReplaceStyle.Render("address") }},
+		{keys: "- address", does: "deposed object: the next apply destroys it (in any group)", styled: func() string { return destroySymbol + " " + resourceDestroyStyle.Render("address") }},
+		{keys: "●", does: "selected for D / T / U / y", styled: func() string { return fastCreate.Render("●") }},
+	}},
+	{"Other", []stateHelpEntry{
+		{keys: "y", does: "copy the address(es) to the clipboard"},
+		{keys: "Y", does: "copy the resource's attributes as JSON (secrets stay redacted unless shown)"},
+		{keys: "x", does: "show / hide sensitive values"},
+		{keys: "r", does: "reload the state"},
+		{keys: "o", does: "show / hide the log of commands run and their output"},
+		{keys: "?", does: "show this key reference"},
+		{keys: "q", does: "quit"},
+	}},
+}
+
+// stateHelpScreen renders the '?' key reference, scrolled down by
+// offset lines (clamped), exactly height lines tall so it replaces the
+// explorer without the screen jumping.
+func stateHelpScreen(width, height, offset int) string {
+	const keyCol = 20
+	titleStyle := lipgloss.NewStyle().Foreground(headerColor).Bold(true)
+	sectionStyle := lipgloss.NewStyle().Foreground(textColor).Bold(true)
+	keyStyle := lipgloss.NewStyle().Foreground(createColor).Bold(true)
+	warnStyle := lipgloss.NewStyle().Foreground(destroyColor)
+	descWidth := width - 4 - keyCol - 2
+
+	var body []string
+	for _, sec := range stateHelpSections {
+		body = append(body, "", "  "+sectionStyle.Render(truncateRunes(sec.title, width-4)))
+		for _, e := range sec.entries {
+			does := truncateRunes(e.does, descWidth)
+			if e.warn {
+				does = warnStyle.Render(does)
+			}
+			key := keyStyle.Render(fmt.Sprintf("%-*s", keyCol, e.keys))
+			if e.styled != nil {
+				key = e.styled() + strings.Repeat(" ", max(0, keyCol-lipgloss.Width(e.keys)))
+			}
+			body = append(body, "    "+key+"  "+does)
+		}
+	}
+
+	// Title and hint line at the top stay put; the body scrolls.
+	room := height - 2
+	maxOffset := max(0, len(body)-room)
+	offset = min(max(offset, 0), maxOffset)
+	hint := "(press any key to close)"
+	if maxOffset > 0 {
+		hint = fmt.Sprintf("(j/k scroll, %d%% • any other key closes)", 100*offset/maxOffset)
+	}
+	lines := []string{"", "  " + titleStyle.Render("State explorer keys") + fastMuted.Render("   "+hint)}
+	end := min(len(body), offset+room)
+	lines = append(lines, body[offset:end]...)
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines[:height], "\n")
+}
+
+// stateSortOrderLabel is sortOrderLabel for state mode.
+func stateSortOrderLabel(opt SortOrder) string {
+	switch opt {
+	case SortDefault:
+		return "default (state order)"
+	case SortByModule:
+		return "by module"
 	default:
-		msg = "Confirm? (y/N)"
+		return sortOrderLabel(opt)
 	}
-	confirmStyle := lipgloss.NewStyle().
-		Background(selectedBg).
-		Foreground(textColor).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(destroyColor).
-		Padding(0, 2)
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("🔺 Terra-Prism - State Viewer"))
-	b.WriteString("\n")
-	b.WriteString(summaryStyle.Render(fmt.Sprintf("  %d resources in state", len(m.addresses))))
-	b.WriteString("\n\n")
-	b.WriteString(m.viewport.View())
-	b.WriteString("\n")
-	b.WriteString(confirmStyle.Render("⚠ "+msg+"  y: confirm  Esc: cancel"))
-	return appStyle.Render(b.String())
 }
 
-func (m StateModel) viewSortPicker() string {
-	var b strings.Builder
-	b.WriteString(searchStyle.Render("Sort by (Enter/Space: select, Esc: close)"))
-	b.WriteString("\n\n")
-	for i, opt := range stateSortOptions {
-		marker := "  "
-		if opt == m.sortOrder {
-			marker = "● "
-		}
-		rowStyle := lipgloss.NewStyle().Foreground(textColor)
-		if i == m.sortCursor {
-			rowStyle = rowStyle.Background(selectedBg)
-		}
-		b.WriteString(rowStyle.Render(marker + stateSortLabel(opt)))
-		b.WriteString("\n")
+// stateSortOrderHint is sortOrderHint for state mode.
+func stateSortOrderHint(opt SortOrder) string {
+	switch opt {
+	case SortDefault:
+		return "— root module first, then child modules"
+	case SortByModule:
+		return "— group by module, then by address"
+	default:
+		return sortOrderHint(opt)
 	}
-	b.WriteString("\n")
-	b.WriteString(helpStyle.Render("j/k: navigate • Enter/Space: select • Esc: close"))
-	return appStyle.Render(b.String())
+}
+
+// Compile-time check that StateModel stays a tea.Model and the shared
+// tree Model stays a valid renderer.
+var (
+	_ tea.Model            = StateModel{}
+	_ foldtree.RowRenderer = Model{}
+)
+
+// startMove opens the 'M' destination prompt for the current targets:
+// one resource gets its new address (prefilled with the current one),
+// several get the module to move them into (prefilled with their
+// shared module, if any).
+func (m StateModel) startMove() (tea.Model, tea.Cmd) {
+	if m.loading || m.running || !m.shared.loaded {
+		return m, nil
+	}
+	targets := m.targets()
+	if len(targets) == 0 {
+		m.setFlash("Nothing selected", false)
+		return m, m.flashClearCmd(false)
+	}
+	ti := textinput.New()
+	ti.Prompt = ""
+	ti.CharLimit = 512
+	ti.Width = max(20, m.view.bannerWidth()-lipgloss.Width(movePromptFor(targets))-8)
+	if len(targets) == 1 {
+		ti.SetValue(targets[0])
+	} else {
+		ti.Placeholder = "module.name (empty: root module)"
+		ti.SetValue(commonModule(m.resourcesByAddress(), targets))
+	}
+	ti.CursorEnd()
+	ti.Focus()
+	m.moving, m.moveSources, m.moveInput = true, targets, ti
+	return m, textinput.Blink
+}
+
+func movePromptFor(sources []string) string {
+	if len(sources) == 1 {
+		return "Move " + sources[0] + " to:"
+	}
+	return fmt.Sprintf("Move %d resources into module:", len(sources))
+}
+
+func (m StateModel) movePrompt() string { return movePromptFor(m.moveSources) }
+
+// handleMoveKey drives the destination prompt; enter validates it and
+// moves on to the usual y/any-key confirmation.
+func (m StateModel) handleMoveKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		m.moving = false
+		return m, nil
+	case "enter":
+		moves, problem := planMoves(m.resourcesByAddress(), m.moveSources, strings.TrimSpace(m.moveInput.Value()))
+		if problem != "" {
+			m.setFlash("✗ "+problem, true)
+			return m, m.flashClearCmd(true) // prompt stays open to fix it
+		}
+		m.moving = false
+		m.confirmOp, m.confirmTargets, m.confirmMoves = runner.StateOpMove, m.moveSources, moves
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.moveInput, cmd = m.moveInput.Update(msg)
+	m.flash = ""
+	return m, cmd
+}
+
+// planMoves turns the prompt's value into state mv pairs, or explains
+// what's wrong with it. One source: dest is its new address. Several:
+// dest is a module ("" for the root), and each resource keeps its own
+// address within it.
+func planMoves(byAddr map[string]tfplan.Resource, sources []string, dest string) ([]runner.StateMove, string) {
+	var moves []runner.StateMove
+	if len(sources) == 1 {
+		switch {
+		case dest == "":
+			return nil, "Type the new address"
+		case dest == sources[0]:
+			return nil, "That's the current address; type a different one"
+		case byAddr[dest].Address != "":
+			return nil, dest + " already exists in state"
+		}
+		return []runner.StateMove{{From: sources[0], To: dest}}, ""
+	}
+	if dest != "" && !strings.HasPrefix(dest, "module.") {
+		return nil, "A module address starts with module. (e.g. module.app), or leave it empty for the root module"
+	}
+	for _, src := range sources {
+		r := byAddr[src]
+		local := src
+		if r.ModuleAddress != "" {
+			local = strings.TrimPrefix(src, r.ModuleAddress+".")
+		}
+		to := local
+		if dest != "" {
+			to = dest + "." + local
+		}
+		if to == src {
+			continue // already there
+		}
+		if byAddr[to].Address != "" {
+			return nil, to + " already exists in state"
+		}
+		moves = append(moves, runner.StateMove{From: src, To: to})
+	}
+	if len(moves) == 0 {
+		return nil, "Every selected resource is already in that module"
+	}
+	return moves, ""
+}
+
+// commonModule returns the module every target is in, or "".
+func commonModule(byAddr map[string]tfplan.Resource, targets []string) string {
+	mod := byAddr[targets[0]].ModuleAddress
+	for _, t := range targets[1:] {
+		if byAddr[t].ModuleAddress != mod {
+			return ""
+		}
+	}
+	return mod
+}
+
+func moveConfirmText(moves []runner.StateMove) string {
+	list := moves[0].From + " → " + moves[0].To
+	if len(moves) > 1 {
+		list += fmt.Sprintf(", +%d more", len(moves)-1)
+	}
+	return fmt.Sprintf("⚠ Move %s in state (no infrastructure changes; update the configuration to match): %s — press 'y' to confirm, any other key to cancel",
+		countNoun(len(moves), "resource", "resources"), list)
 }

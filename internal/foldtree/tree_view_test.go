@@ -382,3 +382,31 @@ func TestTreeViewLowercaseHLStillCollapseExpand(t *testing.T) {
 		t.Fatalf("expected 'h' to collapse alpha (hiding alpha.1), got:\n%s", tv.View())
 	}
 }
+
+// A collapse made directly through State() (a host-specific binding)
+// must be visible after Refresh, without waiting for the next key.
+func TestTreeViewRefreshShowsDirectStateChange(t *testing.T) {
+	t.Parallel()
+	tv := newTestTreeView(40, 10)
+	tv.State().SetCollapsed("alpha", true)
+	tv.Refresh()
+	if strings.Contains(tv.View(), "alpha.1") {
+		t.Fatalf("alpha.1 should be hidden after collapsing alpha:\n%s", tv.View())
+	}
+	tv.State().SetCollapsed("alpha", false)
+	tv.Refresh()
+	if !strings.Contains(tv.View(), "alpha.1") {
+		t.Errorf("alpha.1 should show after expanding alpha:\n%s", tv.View())
+	}
+}
+
+func TestTreeViewSetMatcherStopsScatteredLetterMatches(t *testing.T) {
+	tv := newTestTreeView(40, 10)
+	tv.SetMatcher(SubstringMatch)
+	sendKey(tv, "/")
+	sendKey(tv, "b")
+	sendKey(tv, "t") // "bt" is a subsequence of "beta", not a substring
+	if view := tv.View(); strings.Contains(view, "beta") {
+		t.Fatalf("substring matcher should not match scattered letters, got:\n%s", view)
+	}
+}

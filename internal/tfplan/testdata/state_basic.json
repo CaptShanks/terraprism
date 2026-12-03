@@ -1,0 +1,90 @@
+{
+  "format_version": "1.0",
+  "terraform_version": "1.9.5",
+  "values": {
+    "outputs": {
+      "bucket": {"sensitive": false, "value": "logs", "type": "string"}
+    },
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_s3_bucket.logs",
+          "mode": "managed",
+          "type": "aws_s3_bucket",
+          "name": "logs",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "schema_version": 0,
+          "values": {
+            "bucket": "logs",
+            "force_destroy": false,
+            "tags": {"Environment": "prod"},
+            "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[]}",
+            "owner_id": 123456789012345678
+          },
+          "sensitive_values": {"tags": {}}
+        },
+        {
+          "address": "data.aws_caller_identity.current",
+          "mode": "data",
+          "type": "aws_caller_identity",
+          "name": "current",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "schema_version": 0,
+          "values": {"account_id": "111122223333"},
+          "sensitive_values": {}
+        },
+        {
+          "address": "aws_instance.web[0]",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "web",
+          "index": 0,
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "schema_version": 1,
+          "values": {"ami": "ami-123", "user_data": null},
+          "sensitive_values": {},
+          "tainted": true
+        }
+      ],
+      "child_modules": [
+        {
+          "address": "module.db",
+          "resources": [
+            {
+              "address": "module.db.aws_db_instance.main",
+              "mode": "managed",
+              "type": "aws_db_instance",
+              "name": "main",
+              "provider_name": "registry.terraform.io/hashicorp/aws",
+              "schema_version": 2,
+              "values": {
+                "identifier": "main",
+                "password": "hunter2",
+                "connection": {"host": "db.internal", "token": "abc"}
+              },
+              "sensitive_values": {"password": true, "connection": {"token": true}}
+            }
+          ],
+          "child_modules": [
+            {
+              "address": "module.db.module.replica",
+              "resources": [
+                {
+                  "address": "module.db.module.replica.aws_db_instance.replica",
+                  "mode": "managed",
+                  "type": "aws_db_instance",
+                  "name": "replica",
+                  "provider_name": "registry.terraform.io/hashicorp/aws",
+                  "schema_version": 2,
+                  "values": {"identifier": "replica"},
+                  "sensitive_values": {},
+                  "deposed_key": "00000001"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
