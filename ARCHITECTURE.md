@@ -73,7 +73,7 @@ flowchart TD
 | `internal/tfplan` | Decodes `terraform show -json` via `hashicorp/terraform-json`, builds the pre-diffed `Attribute` tree, exposes plan-wide summary counts | *(none — leaf package)* |
 | `internal/history` | Persists/lists/renames plan & apply runs as JSON envelope files, and owns `~/.terraprism/` as the one directory both history files and `runner`'s interim `.tfplan` files live in | *(none)* |
 | `internal/tui` | Renders a `*tfplan.Plan` — either interactively (Bubble Tea `Model`) or flat (`PrintPlan`) — and, for `plan`/`apply`/`destroy`, drives `internal/runner`'s streaming functions itself from inside the running program | `tfplan`, `runner`, `history` (picker only), `updater` (update nudge), `foldtree` (navigation, rendering, search, pickers, log pane) |
-| `internal/foldtree` | A generic, plan-agnostic TUI toolkit, not just navigation: `State` (cursor+scroll+collapse), `TreeView` (a full render+search `tea.Model` built on `State`), `Picker[T]` (a generic picker overlay), `LogPane` (an autoscrolling, searchable text pane), and `SplitView` (a primary+auxiliary pane compositor) | *(none — leaf package)* |
+| `internal/foldtree` | A generic, plan-agnostic TUI toolkit, not just navigation: `State` (cursor+scroll+collapse), `TreeView` (a render+search `tea.Model` built on `State`; it renders only the rows on screen, and `Grouping` payloads let search and `n`/`N` step through a group's items), `Picker[T]` (a generic picker overlay), `LogPane` (an autoscrolling, searchable text pane), and `SplitView` (a primary+auxiliary pane compositor) | *(none — leaf package)* |
 | `internal/updater` | Checks GitHub Releases for newer versions and self-updates the binary | *(none)* |
 
 ## File Tree

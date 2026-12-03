@@ -7,7 +7,7 @@ package foldtree
 // returning.
 type State struct {
 	roots     []Node
-	parent    map[string]string
+	parent    map[string]string // built on first use after SetTree; see parentOf
 	collapsed map[string]bool
 
 	rows       []Row
@@ -50,7 +50,10 @@ func (s *State) SetHeight(h int) {
 // that, it clamps to a valid row index.
 func (s *State) SetTree(roots []Node) {
 	s.roots = roots
-	s.parent = buildParentMap(roots)
+	// Built lazily: it covers every node (attributes included) but is
+	// only needed when the selected row disappears, and building it on
+	// every SetTree dominated each search keystroke on large trees.
+	s.parent = nil
 	s.refreshPreservingSelection()
 }
 
@@ -242,7 +245,7 @@ func (s *State) restoreSelection(prevID string) {
 	}
 	for id, hasParent := prevID, true; hasParent; {
 		var next string
-		next, hasParent = s.parent[id]
+		next, hasParent = s.parentOf(id)
 		if !hasParent {
 			break
 		}
@@ -253,6 +256,16 @@ func (s *State) restoreSelection(prevID string) {
 		id = next
 	}
 	s.clampCursor()
+}
+
+// parentOf returns id's parent in the current tree, building the
+// parent map on first use since the last SetTree.
+func (s *State) parentOf(id string) (string, bool) {
+	if s.parent == nil {
+		s.parent = buildParentMap(s.roots)
+	}
+	p, ok := s.parent[id]
+	return p, ok
 }
 
 func (s *State) clampCursor() {

@@ -94,6 +94,11 @@ type TreeView struct {
 	// matcher decides whether one search term matches a row's search
 	// text; nil means FuzzyMatch.
 	matcher func(text, term string) bool
+
+	// searchText caches each searchable node's lower-cased SearchText
+	// by ID, for the tree last given to SetTree, so a search keystroke
+	// doesn't rebuild and lower-case every row's text again.
+	searchText map[string]string
 }
 
 var _ tea.Model = TreeView{}
@@ -141,6 +146,7 @@ func (t *TreeView) Refresh() { t.sync() }
 // need to account for the query itself.
 func (t *TreeView) SetTree(roots []Node) {
 	t.allRoots = roots
+	t.searchText = nil
 	t.applySearchFilter()
 	t.sync()
 }
@@ -344,12 +350,19 @@ func (t *TreeView) applySearchFilter() {
 	if match == nil {
 		match = FuzzyMatch
 	}
+	if t.searchText == nil {
+		t.searchText = make(map[string]string)
+	}
 	matches := func(n Node) bool {
-		s, ok := n.Payload.(Searchable)
+		text, ok := t.searchText[n.ID]
 		if !ok {
-			return false
+			s, searchable := n.Payload.(Searchable)
+			if !searchable {
+				return false
+			}
+			text = strings.ToLower(s.SearchText())
+			t.searchText[n.ID] = text
 		}
-		text := strings.ToLower(s.SearchText())
 		for _, term := range terms {
 			if !match(text, term) {
 				return false
@@ -496,25 +509,57 @@ func (t *TreeView) sync() {
 		return
 	}
 	t.viewport.SetContent(t.render())
-	t.viewport.SetYOffset(t.nav.Offset())
+	t.viewport.SetYOffset(0)
 }
 
+// render returns just the lines currently on screen: nav owns the
+// scroll offset (in lines), so only the rows overlapping
+// [offset, offset+height) are rendered, and the viewport shows that
+// window as-is. Rendering every row on every keystroke made each key
+// cost time proportional to the whole tree (~12ms at 10,000 rows).
+// Each row's rendered line count must equal its Height, which hosts
+// already guarantee (heights are counted from the rendered text).
 func (t *TreeView) render() string {
 	rows := t.nav.Rows()
 	if len(rows) == 0 {
 		return t.renderer.EmptyMessage(t.searchQuery)
 	}
 
+	offset, height := t.nav.Offset(), t.viewport.Height
+	if height <= 0 {
+		return ""
+	}
 	selected := t.nav.SelectedIndex()
-	var b strings.Builder
+	lines := make([]string, 0, height)
+	pos := 0 // first line of rows[i]
 	for i, row := range rows {
-		b.WriteString(t.renderer.RenderRow(row, i == selected, t.viewport.Width, t.searchQuery))
-		b.WriteString("\n")
+		h := max(row.Height, 1)
+		if pos+h <= offset {
+			pos += h
+			continue
+		}
+		if pos >= offset+height {
+			break
+		}
+		rowLines := strings.Split(t.renderer.RenderRow(row, i == selected, t.viewport.Width, t.searchQuery), "\n")
+		if skip := offset - pos; skip > 0 {
+			rowLines = rowLines[min(skip, len(rowLines)):]
+		}
+		lines = append(lines, rowLines...)
+		pos += h
+		if len(lines) >= height {
+			break
+		}
 	}
-	for i := 0; i < t.extraPadding; i++ {
-		b.WriteString("\n")
+	if len(lines) > height {
+		lines = lines[:height]
 	}
-	return b.String()
+	// Past the last row is the trailing padding (SetExtraPadding), which
+	// nav's scroll range already includes: draw it as blank lines.
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // ViewSearchBar renders the search input line (while typing) or the

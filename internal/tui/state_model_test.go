@@ -480,10 +480,40 @@ func BenchmarkStateExplorerBuild(b *testing.B) {
 	}
 }
 
-// BenchmarkStateExplorerKeystroke measures one cursor move plus a full
-// re-render on a 2,000-resource state, i.e. per-keystroke latency.
+// BenchmarkStateExplorerKeystroke measures one cursor move plus a
+// re-render, i.e. per-keystroke latency. It should stay flat as the
+// state grows: only the rows on screen are rendered.
 func BenchmarkStateExplorerKeystroke(b *testing.B) {
-	st, err := tfplan.DecodeStateBytes([]byte(largeStateJSON(2000)))
+	for _, n := range []int{2000, 10000} {
+		b.Run(fmt.Sprintf("resources=%d", n), func(b *testing.B) { benchStateKeystroke(b, n) })
+	}
+}
+
+// BenchmarkStateExplorerSearchKeystroke measures typing one more
+// character into an open search on a 10,000-resource state.
+func BenchmarkStateExplorerSearchKeystroke(b *testing.B) {
+	st, err := tfplan.DecodeStateBytes([]byte(largeStateJSON(10000)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	shared := &stateShared{marks: map[string]bool{}, loaded: true}
+	m := StateModel{view: newStateViewModel("", shared), shared: shared, addrSet: map[string]bool{}}
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	m = nm.(StateModel)
+	m.view.setStateResources(st.Resources)
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = nm.(StateModel)
+	keys := []tea.KeyMsg{{Type: tea.KeyRunes, Runes: []rune("9")}, {Type: tea.KeyBackspace}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		nm, _ := m.Update(keys[i%2])
+		m = nm.(StateModel)
+		_ = m.View()
+	}
+}
+
+func benchStateKeystroke(b *testing.B, n int) {
+	st, err := tfplan.DecodeStateBytes([]byte(largeStateJSON(n)))
 	if err != nil {
 		b.Fatal(err)
 	}

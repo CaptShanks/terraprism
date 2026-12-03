@@ -64,6 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   infrastructure, and a legend for the row colors and symbols. Scrolls
   with `j`/`k` on short terminals.
 
+### Performance
+
+- Plan and state views render only the rows on screen instead of the
+  whole tree on every keystroke: a cursor move on a 10,000-resource state
+  went from ~17ms to ~0.2ms, and on a real 434-resource state from ~1ms
+  to ~0.3ms. Search keystrokes no longer rebuild a parent map of every
+  node or re-lower-case every row's search text (10,000 resources:
+  ~11ms to ~1ms per key).
+
 ### Fixed
 
 - Plan and state views: an applied search, an active filter, a sort
