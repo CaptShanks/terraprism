@@ -21,7 +21,7 @@ import (
 )
 
 // version is overridden at build time via -ldflags "-X main.version=..."; release tags carry a "v" prefix.
-var version = "0.14.0"
+var version = "0.15.0"
 
 var (
 	printMode  = false
