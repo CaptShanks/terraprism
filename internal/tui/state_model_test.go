@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -185,10 +186,7 @@ func TestStateExplorerHeaderSummarizesState(t *testing.T) {
 
 	for _, want := range []string{
 		"State Explorer",
-		"4 resources",
-		"1 data sources",
-		"1 modules",
-		"1 tainted",
+		"3 resources, 1 data source, 1 module, 1 tainted",
 		"written by v1.9.5",
 	} {
 		if !strings.Contains(view, want) {
@@ -1015,4 +1013,284 @@ func TestStateExplorerResourceIDWithNewlineStaysOnOneRow(t *testing.T) {
 	if n := len(strings.Split(out, "\n")); n != 40 {
 		t.Fatalf("view is %d lines, want exactly the 40-line terminal", n)
 	}
+}
+
+// deposedStateJSON is a failed create_before_destroy replacement: the
+// current object and a deposed one share an address, as `show -json`
+// reports them.
+const deposedStateJSON = `{"format_version":"1.0","terraform_version":"1.9.5","values":{"root_module":{"resources":[
+{"address":"aws_instance.web","mode":"managed","type":"aws_instance","name":"web","provider_name":"p","schema_version":1,
+ "values":{"id":"i-new","ami":"ami-2"},"sensitive_values":{}},
+{"address":"aws_instance.web","mode":"managed","type":"aws_instance","name":"web","provider_name":"p","schema_version":1,
+ "values":{"id":"i-old","ami":"ami-1"},"sensitive_values":{},"deposed_key":"00000001"}
+]}}}`
+
+const deposedRowID = "aws_instance.web#deposed:00000001"
+
+func TestStateExplorerDeposedObjectGetsItsOwnRow(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, deposedStateJSON)
+	ids := map[string]int{}
+	for _, r := range m.view.treeView.State().Rows() {
+		ids[r.ID]++
+	}
+	for id, n := range ids {
+		if n > 1 {
+			t.Errorf("row ID %q appears %d times; every row needs a unique ID", id, n)
+		}
+	}
+	if ids["aws_instance.web"] != 1 || ids[deposedRowID] != 1 {
+		t.Fatalf("want one current and one deposed row, got IDs %v", ids)
+	}
+	view := stripANSI(m.View())
+	if !strings.Contains(view, "1 resource, 1 deposed") {
+		t.Errorf("header should count the deposed object apart from resources:\n%s", view)
+	}
+	if !strings.Contains(view, "- aws_instance.web deposed object 00000001, will be destroyed on next apply") {
+		t.Errorf("deposed row should carry the destroy symbol and note:\n%s", view)
+	}
+
+	// Expanding the deposed object must not expand the current one.
+	selectStateRow(t, &m, deposedRowID)
+	m, _ = pressStateKey(t, m, "l")
+	nav := m.view.treeView.State()
+	if nav.IsCollapsed(deposedRowID) || !nav.IsCollapsed("aws_instance.web") {
+		t.Fatalf("expanding the deposed row changed the wrong fold: deposed collapsed=%v current collapsed=%v",
+			nav.IsCollapsed(deposedRowID), nav.IsCollapsed("aws_instance.web"))
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, `"i-old"`) || strings.Contains(view, `"i-new"`) {
+		t.Errorf("expanded deposed row should show only the deposed object's values:\n%s", view)
+	}
+}
+
+func TestStateExplorerDeposedRowActionsTargetAddressOnce(t *testing.T) {
+	m, log := newLoadedStateModel(t, nil, deposedStateJSON)
+	selectStateRow(t, &m, deposedRowID)
+	m, _ = pressStateKey(t, m, " ")
+	selectStateRow(t, &m, "aws_instance.web")
+	m, _ = pressStateKey(t, m, " ") // unmark: both rows share the address mark
+	m, _ = pressStateKey(t, m, " ")
+	if got := m.targets(); strings.Join(got, ",") != "aws_instance.web" {
+		t.Fatalf("targets() = %q, want the address once", got)
+	}
+	m, _ = pressStateKey(t, m, "D")
+	m, cmd := pressStateKey(t, m, "y")
+	m = runStateCmd(t, m, cmd)
+	calls := readStateCalls(t, log)
+	var rm []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "state rm") {
+			rm = append(rm, c)
+		}
+	}
+	if len(rm) != 1 || rm[0] != "state rm aws_instance.web" {
+		t.Errorf("state rm calls = %q, want one `state rm aws_instance.web`", rm)
+	}
+}
+
+func TestStateFilterDeposedShowsOnlyDeposedObjects(t *testing.T) {
+	m, _ := newLoadedStateModel(t, nil, deposedStateJSON)
+	m, _ = pressStateKey(t, m, "f")
+	for range 3 { // managed, data sources, tainted, deposed
+		m, _ = pressStateKey(t, m, "j")
+	}
+	m, _ = pressStateKey(t, m, " ")
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+	var resources []string
+	for _, r := range m.view.treeView.State().Rows() {
+		if info := r.Payload.(rowInfo); info.kind == rowResource {
+			resources = append(resources, r.ID)
+		}
+	}
+	if strings.Join(resources, ",") != deposedRowID {
+		t.Errorf("deposed filter rows = %q, want only the deposed object", resources)
+	}
+}
+
+// captureClipboard redirects copyToClipboard for the rest of the test
+// and returns a func decoding what was last copied from its OSC 52
+// sequence.
+func captureClipboard(t *testing.T) func() string {
+	t.Helper()
+	t.Setenv("TMUX", "")
+	var buf strings.Builder
+	old := clipboardOut
+	clipboardOut = &buf
+	t.Cleanup(func() { clipboardOut = old })
+	return func() string {
+		s := buf.String()
+		i := strings.LastIndex(s, "]52;c;")
+		if i < 0 {
+			t.Fatalf("no OSC 52 sequence written: %q", s)
+		}
+		payload := strings.TrimRight(s[i+len("]52;c;"):], "\a\x1b\\")
+		b, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			t.Fatalf("decoding OSC 52 payload %q: %v", payload, err)
+		}
+		return string(b)
+	}
+}
+
+func TestStateExplorerYCopiesMarkedAddresses(t *testing.T) {
+	copied := captureClipboard(t)
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	selectStateRow(t, &m, "aws_instance.web")
+	m, _ = pressStateKey(t, m, " ")
+	selectStateRow(t, &m, "module.db.aws_db_instance.main")
+	m, _ = pressStateKey(t, m, " ")
+	m, _ = pressStateKey(t, m, "y")
+	if got := copied(); got != "aws_instance.web\nmodule.db.aws_db_instance.main" {
+		t.Errorf("y copied %q, want both marked addresses, one per line", got)
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "Copied 2 addresses") {
+		t.Errorf("copy flash missing:\n%s", view)
+	}
+}
+
+func TestStateExplorerShiftYCopiesJSONWithSecretsRedactedUntilRevealed(t *testing.T) {
+	copied := captureClipboard(t)
+	m, _ := newLoadedStateModel(t, nil, testStateJSON)
+	m, _ = pressStateKey(t, m, "E")
+	selectStateRow(t, &m, "module.db.aws_db_instance.main#password")
+	m, _ = pressStateKey(t, m, "Y")
+	got := copied()
+	if !strings.Contains(got, `"id": "db-1"`) || strings.Contains(got, "hunter2") || !strings.Contains(got, "(sensitive value)") {
+		t.Errorf("Y from an attribute row should copy the resource's JSON with the secret redacted, got:\n%s", got)
+	}
+	m, _ = pressStateKey(t, m, "x")
+	m, _ = pressStateKey(t, m, "Y")
+	if got := copied(); !strings.Contains(got, `"password": "hunter2"`) {
+		t.Errorf("Y after x should include the revealed secret, got:\n%s", got)
+	}
+}
+
+func TestStateExplorerShiftYOnDeposedRowCopiesDeposedObject(t *testing.T) {
+	copied := captureClipboard(t)
+	m, _ := newLoadedStateModel(t, nil, deposedStateJSON)
+	selectStateRow(t, &m, deposedRowID)
+	m, _ = pressStateKey(t, m, "Y")
+	if got := copied(); !strings.Contains(got, "i-old") || strings.Contains(got, "i-new") {
+		t.Errorf("Y on the deposed row copied the wrong object:\n%s", got)
+	}
+}
+
+func TestSnippetAround(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("a", 50) + "MATCH" + strings.Repeat("b", 50)
+	tests := []struct {
+		name, s   string
+		at, width int
+		want      string
+	}{
+		{"short value unchanged", "abc", 1, 10, "abc"},
+		{"match in middle keeps context both sides", long, 50, 15, "…aaaaaMATCHbbbbb…"},
+		{"match at start has no leading ellipsis", "MATCH" + strings.Repeat("x", 30), 0, 10, "MATCHxxxxx…"},
+		{"match at end has no trailing ellipsis", strings.Repeat("x", 30) + "MATCH", 30, 10, "…xxxxxMATCH"},
+		{"multibyte runes counted as runes", strings.Repeat("é", 20) + "MATCH" + strings.Repeat("é", 20), 40, 9, "…ééé" + "MATCH" + "é…"},
+		{"tight width shrinks the lead so the whole match fits", long, 50, 6, "…aMATCH…"},
+		{"width equal to match shows just the match", long, 50, 5, "…MATCH…"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := snippetAround(tt.s, tt.at, len("MATCH"), tt.width)
+			if got != tt.want {
+				t.Errorf("snippetAround(..., %d, %d) = %q, want %q", tt.at, tt.width, got, tt.want)
+			}
+			if !strings.Contains(got, "MATCH") && strings.Contains(tt.s, "MATCH") {
+				t.Errorf("snippet lost the match: %q", got)
+			}
+		})
+	}
+}
+
+func TestStateSearchOnLongValueShowsTrimmedSnippetWithMatch(t *testing.T) {
+	arn := "arn:aws:iam::123456789012:role/" + strings.Repeat("platform-", 20) + "needle-role"
+	state := `{"format_version":"1.0","terraform_version":"1.9.5","values":{"root_module":{"resources":[
+{"address":"aws_iam_role.r","mode":"managed","type":"aws_iam_role","name":"r","provider_name":"p","schema_version":0,
+ "values":{"id":"r","arn":"` + arn + `"},"sensitive_values":{}}]}}}`
+	m, _ := newLoadedStateModel(t, nil, state)
+	m, _ = pressStateKey(t, m, "/")
+	for _, r := range "needle" {
+		m, _ = pressStateKey(t, m, string(r))
+	}
+	var row string
+	for _, l := range strings.Split(stripANSI(m.View()), "\n") {
+		if strings.Contains(l, "aws_iam_role.r") {
+			row = l
+		}
+	}
+	if !strings.Contains(row, "needle") || !strings.Contains(row, "…") || strings.Contains(row, arn) {
+		t.Errorf("search hit should show a trimmed snippet around the match, got row %q", row)
+	}
+}
+
+func TestStateConfirmationWrapsInsteadOfHidingTargetsAndChoice(t *testing.T) {
+	long := `module.eks.module.addons.aws_iam_role_policy_attachment.this["arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"]`
+	state := `{"format_version":"1.0","terraform_version":"1.9.5","values":{"root_module":{"child_modules":[
+{"address":"module.eks.module.addons","resources":[
+{"address":` + fmt.Sprintf("%q", long) + `,"mode":"managed","type":"aws_iam_role_policy_attachment","name":"this",
+ "index":"arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy","provider_name":"p","schema_version":0,"values":{"id":"x"},"sensitive_values":{}}]}]}}}`
+	m, _ := newLoadedStateModel(t, nil, state)
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	m = nm.(StateModel)
+	selectStateRow(t, &m, long)
+
+	check := func(what string, wants ...string) {
+		t.Helper()
+		out := m.View()
+		if n := len(strings.Split(out, "\n")); n != 30 {
+			t.Errorf("%s: view is %d lines, want the 30-line terminal", what, n)
+		}
+		flat := strings.Join(strings.Fields(stripANSI(out)), " ")
+		for _, w := range wants {
+			if !strings.Contains(flat, w) {
+				t.Errorf("%s: confirmation should show %q, got:\n%s", what, w, stripANSI(out))
+			}
+		}
+	}
+
+	m, _ = pressStateKey(t, m, "D")
+	check("remove", "AmazonEKSWorkerNodePolicy", "press 'y' to confirm", "NOT destroyed")
+	m, _ = pressStateKey(t, m, "n")
+	check("after cancel")
+
+	m, _ = pressStateKey(t, m, "M")
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m = nm.(StateModel)
+	for _, r := range "module.eks.aws_iam_role_policy_attachment.moved" {
+		nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = nm.(StateModel)
+	}
+	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(StateModel)
+	check("move", "→ module.eks.aws_iam_role_policy_attachment.moved", "press 'y' to confirm")
+}
+
+func TestStateSearchHitStaysOnScreenAfterLongModuleAddress(t *testing.T) {
+	addr := `module.eks[0].module.self_managed_node_group["ng1"].aws_autoscaling_group.this[0]`
+	arn := "arn:aws:autoscaling:us-east-1:123456789012:autoScalingGroup:0f1e2d3c-4b5a-6978-8f9e-0a1b2c3d4e5f:autoScalingGroupName/team-dev-ng1-20260409"
+	state := `{"format_version":"1.0","terraform_version":"1.9.5","values":{"root_module":{"child_modules":[
+{"address":"module.eks[0].module.self_managed_node_group[\"ng1\"]","resources":[
+{"address":` + fmt.Sprintf("%q", addr) + `,"mode":"managed","type":"aws_autoscaling_group","name":"this","index":0,
+ "provider_name":"p","schema_version":0,"values":{"id":"x","arn":"` + arn + `"},"sensitive_values":{}}]}]}}}`
+	m, _ := newLoadedStateModel(t, nil, state)
+	const width = 120
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+	m = nm.(StateModel)
+	m, _ = pressStateKey(t, m, "/")
+	for _, r := range "team-dev-ng1" {
+		m, _ = pressStateKey(t, m, string(r))
+	}
+	for _, l := range strings.Split(stripANSI(m.View()), "\n") {
+		if strings.Contains(l, "aws_autoscaling_group.this[0]") {
+			if visible := []rune(l); len(visible) > width && !strings.Contains(string(visible[:width]), "team-dev-ng1") ||
+				!strings.Contains(l, "team-dev-ng1") {
+				t.Fatalf("matched value cut off past column %d:\n%q", width, l)
+			}
+			return
+		}
+	}
+	t.Fatal("resource row not found")
 }

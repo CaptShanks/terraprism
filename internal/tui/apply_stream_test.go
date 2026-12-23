@@ -449,9 +449,18 @@ func TestTabBrowsesAndSearchesPlanWhileApplying(t *testing.T) {
 		}
 	}
 
+	// The footer is cut at the terminal's edge (80 columns here, after
+	// padding), so the tab hint has to come early enough to survive.
+	onScreen := func(footer string) string { return truncateRunes(footer, 80-4) }
+	if f := onScreen(mm.viewHelpFooter()); !strings.Contains(f, "tab: browse plan") {
+		t.Errorf("tab hint cut off an 80-column footer: %q", f)
+	}
 	press("tab")
 	if !mm.treeFocused {
 		t.Fatal("tab should move the keys to the plan tree")
+	}
+	if f := onScreen(mm.viewHelpFooter()); !strings.Contains(f, "tab: back to output") {
+		t.Errorf("tab-back hint cut off an 80-column footer: %q", f)
 	}
 	if footer := mm.viewHelpFooter(); !strings.Contains(footer, "browsing plan") || !strings.Contains(footer, "quit disabled") {
 		t.Errorf("footer should say the plan has focus and quit is disabled: %q", footer)

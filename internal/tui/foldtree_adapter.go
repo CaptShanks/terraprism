@@ -107,13 +107,26 @@ func (m *Model) buildResourceNodeAt(r tfplan.Resource, depth int, g *stateGroup)
 	if m.stateMode {
 		info.searchExtra = stateSearchExtra(r)
 	}
+	id := resourceNodeID(r)
 	return foldtree.Node{
-		ID:          r.Address,
+		ID:          id,
 		Height:      1,
 		Collapsible: true,
 		Payload:     info,
-		Children:    m.buildAttributeNodes(r.Address, r.Attributes, depth+1, true),
+		Children:    m.buildAttributeNodes(id, r.Attributes, depth+1, true),
 	}
+}
+
+// resourceNodeID is r's tree row ID: its address, plus the deposed key
+// for a deposed object, which shares its address with the current
+// object -- two rows with one ID would share fold state and cursor
+// position. The suffix starts with '#', so resolveResourceAddress still
+// maps the row (and its attribute rows) back to the address.
+func resourceNodeID(r tfplan.Resource) string {
+	if r.DeposedKey == "" {
+		return r.Address
+	}
+	return r.Address + "#deposed:" + r.DeposedKey
 }
 
 // GroupsChildren implements foldtree.Grouping: a state-mode type group

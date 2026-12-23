@@ -96,6 +96,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   linear instead of quadratic (2,000-resource state: 1.2s to 47ms).
 - `taint`/`untaint` from the state view now pass the user's `-state=`
   flag, like `state rm` already did.
+- State explorer: `-id=<id>` was ignored after the move to `show -json`;
+  it again shows only the resource with that id, as `state list -id`
+  does.
+- State explorer: empty maps and lists showed as `null`; they now show as
+  `{}` and `[]`.
+- State explorer: a newline or terminal escape in a resource id or
+  matched value split its row or reached the terminal; it is now shown
+  escaped (`\n`, `\x1b`).
+- Plan and state views: a deposed object (left behind by a failed
+  `create_before_destroy` replacement) shared its row ID with the current
+  object at the same address, so expanding, the cursor and `Y` could act
+  on the wrong one. Each now gets its own row, and the state header
+  counts deposed objects separately.
+- State explorer: remove/taint/untaint/move confirmations were cut off at
+  one line, hiding long addresses, the move destination and the y/cancel
+  choice; they now wrap.
+- State explorer: header counts are no longer inflated by data sources
+  ("3 resources, 1 data source" rather than "4 resources, 1 data
+  sources"), and use the singular for one.
+- State explorer: a search hit on a value after a long module address
+  was cut off at the screen edge; the snippet now fits the row and always
+  shows the whole match.
+- Search bar said "(1/0 matches)" once the only match was gone; it now
+  says "no matches".
+- Plan view: while `plan` runs, or after it fails, the empty tree blamed
+  filters ("No resources match the current filters"); it now says the
+  plan is running or failed. `tab: browse plan` is now listed first in
+  the output-pane footer, so a narrow terminal doesn't cut it off, and
+  it's only offered once there is a plan to browse.
 
 ## [0.14.0] - 2026-12-02
 

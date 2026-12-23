@@ -538,3 +538,24 @@ func TestViewHelpFooterUsesCompactTextForNarrowWidths(t *testing.T) {
 		t.Fatalf("expected compact help footer, got %q", got)
 	}
 }
+
+func TestPlanDeposedDestroyGetsItsOwnRow(t *testing.T) {
+	t.Parallel()
+	// A plan replacing a resource whose earlier create_before_destroy
+	// failed has two changes at one address: the current object's and
+	// the deposed object's destroy.
+	m := newTestModel([]tfplan.Resource{
+		{Address: "aws_instance.web", Action: tfplan.ActionReplace, Attributes: []tfplan.Attribute{{Name: "ami", Path: "ami", Action: tfplan.ActionUpdate, Old: "a", New: "b", Kind: tfplan.KindString}}},
+		{Address: "aws_instance.web", Action: tfplan.ActionDelete, DeposedKey: "00000001", Attributes: []tfplan.Attribute{{Name: "ami", Path: "ami", Action: tfplan.ActionDelete, Old: "z", Kind: tfplan.KindString}}},
+	})
+	seen := map[string]bool{}
+	for _, r := range m.treeView.State().Rows() {
+		if seen[r.ID] {
+			t.Fatalf("row ID %q is used twice", r.ID)
+		}
+		seen[r.ID] = true
+	}
+	if !seen["aws_instance.web"] || !seen["aws_instance.web#deposed:00000001"] {
+		t.Errorf("want rows for the current and the deposed object, got %v", seen)
+	}
+}

@@ -575,7 +575,11 @@ func (t TreeView) ViewSearchBar(style func(string) string) string {
 	}
 	if t.searchQuery != "" {
 		current, total := t.matchStatus()
-		line := "Search: \"" + t.searchQuery + "\" (" + strconv.Itoa(current+1) + "/" + strconv.Itoa(total) + " matches)"
+		count := strconv.Itoa(current+1) + "/" + strconv.Itoa(total) + " matches"
+		if total == 0 { // e.g. the only match was just removed
+			count = "no matches"
+		}
+		line := "Search: \"" + t.searchQuery + "\" (" + count + ")"
 		return style(line) + "\n\n"
 	}
 	return ""

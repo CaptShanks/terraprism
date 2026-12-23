@@ -106,6 +106,7 @@ func convertResourceChange(rc *tfjson.ResourceChange) *Resource {
 		ReplacePattern: replacePattern,
 		ActionReasons:  actionReasons,
 		IsDataSource:   rc.Mode == tfjson.DataResourceMode,
+		DeposedKey:     rc.DeposedKey,
 		Attributes:     attrs,
 	}
 }

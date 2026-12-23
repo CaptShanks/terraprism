@@ -410,3 +410,16 @@ func TestTreeViewSetMatcherStopsScatteredLetterMatches(t *testing.T) {
 		t.Fatalf("substring matcher should not match scattered letters, got:\n%s", view)
 	}
 }
+
+func TestTreeViewSearchBarSaysNoMatchesInsteadOfOneOfZero(t *testing.T) {
+	tv := newTestTreeView(40, 10)
+	sendKey(tv, "/")
+	for _, r := range "zzz" {
+		sendKey(tv, string(r))
+	}
+	sendKey(tv, "enter")
+	bar := tv.ViewSearchBar(nil)
+	if strings.Contains(bar, "1/0") || !strings.Contains(bar, `"zzz" (no matches)`) {
+		t.Fatalf("search bar = %q, want it to say no matches", bar)
+	}
+}

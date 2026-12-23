@@ -93,6 +93,11 @@ type Model struct {
 	// TreeView renders through the Model snapshot it was built with, so
 	// a plain field updated later would never reach it.
 	stateShared *stateShared
+
+	// phase mirrors planning/planErr for EmptyMessage, which renders
+	// through the TreeView's construction-time snapshot of this Model
+	// (see stateShared), so it needs a pointer to see them change.
+	phase *planPhase
 	// stateFooter, when set, replaces the state-mode help footer (e.g.
 	// the keys of an open prompt).
 	stateFooter string
@@ -100,6 +105,10 @@ type Model struct {
 	// stateStatus is the pre-rendered status line shown under the
 	// summary in state mode (loading spinner, confirmation, result).
 	stateStatus string
+	// stateStatusExtra is how many lines past one the state explorer's
+	// status banner wraps onto (a long confirmation), reserved by
+	// chromeHeight so the screen still fits the terminal.
+	stateStatusExtra int
 }
 
 // stateShared is state-explorer data shared by pointer between the live
@@ -259,6 +268,7 @@ func newModel(plan *tfplan.Plan, version string, planOutput string) Model {
 		currentVersion:  version,
 		planOutput:      planOutput,
 		spinner:         spinner.New(spinner.WithSpinner(spinner.Dot)),
+		phase:           &planPhase{},
 	}
 	m.treeView = *foldtree.NewTreeView(m)
 	m.outputPane = *foldtree.NewLogPane()
@@ -341,6 +351,7 @@ func NewModelPlanning(opts runner.Options, version string, applyMode bool) Model
 	m.tfCommand = string(opts.Cmd)
 	m.planOptions = opts
 	m.planning = true
+	m.phase.planning = true
 	m.outputPane.SetTitle("Plan Output")
 	m.outputPane.SetVisible(true)
 	return m
@@ -447,7 +458,7 @@ func (m Model) chromeHeight() (header, footer int) {
 	// so the layout never jumps) + the blank line before the tree.
 	header = 6
 	if m.stateMode {
-		header = 7 // + the always-reserved status banner line
+		header = 7 + m.stateStatusExtra // + the always-reserved status banner line(s)
 	}
 	header += m.statusChromeLines()
 	footer = 3 // blank line (help's top margin) + help text + appStyle's bottom padding
@@ -655,8 +666,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case planDoneMsg:
 		m.planning = false
+		m.phase.planning = false
 		if msg.err != nil {
 			m.planErr = msg.err
+			m.phase.failed = true
+			m.treeView.Refresh() // show the failure in place of the empty tree
 			return m, nil
 		}
 		m.plan = withDisplayResources(msg.result.Plan)
@@ -755,13 +769,26 @@ func handleKeyToggleOutput(m Model) (Model, tea.Cmd, bool) {
 // governed by their own handlers, so a running apply can't be
 // interrupted from here.
 func handleKeyFocus(m Model) (Model, tea.Cmd, bool) {
-	if !m.outputPane.Visible() {
+	if !m.outputPane.Visible() || (!m.treeFocused && !m.hasPlanToBrowse()) {
 		return m, nil, false
 	}
 	m.treeFocused = !m.treeFocused
 	m.reflow()
 	m.treeView.Refresh() // draw (or stop drawing) the cursor row as focused
 	return m, nil, true
+}
+
+// planPhase is the plan's live progress, shared by pointer (see
+// Model.phase).
+type planPhase struct {
+	planning bool
+	failed   bool
+}
+
+// hasPlanToBrowse reports whether there's a plan for tab to switch to:
+// not while plan is still running or after it failed.
+func (m Model) hasPlanToBrowse() bool {
+	return !m.planning && m.planErr == nil && m.plan != nil && len(m.plan.Resources) > 0
 }
 
 func handleKeyFilter(m Model) (Model, tea.Cmd, bool) {
@@ -1170,6 +1197,10 @@ func (m Model) EmptyMessage(searchQuery string) string {
 		msg = "Reading state..."
 	case m.stateMode:
 		msg = "No resources in state."
+	case m.phase != nil && m.phase.planning:
+		msg = "Planning... the changes appear here once the plan finishes."
+	case m.phase != nil && m.phase.failed:
+		msg = "The plan failed, so there are no changes to show. The output below has the error."
 	default:
 		msg = "No resources match the current filters. Press 'f' to change filters."
 	}
@@ -2060,9 +2091,15 @@ func (m Model) viewHelpFooter() string {
 		if m.outputPane.WordWrap() {
 			wrapState = "on"
 		}
-		navHint := fmt.Sprintf("j/k/gg/G: nav • h/l: scroll sideways • /: search • n/N: cycle • w: wrap (%s) • tab: browse plan", wrapState)
+		// The tab hint leads: the footer is cut at the terminal's edge,
+		// and switching to the plan is the one thing here that isn't
+		// obvious.
+		navHint := fmt.Sprintf("tab: browse plan • j/k/gg/G: nav • h/l: scroll sideways • /: search • n/N: cycle • w: wrap (%s)", wrapState)
+		if !m.hasPlanToBrowse() {
+			navHint = strings.TrimPrefix(navHint, "tab: browse plan • ")
+		}
 		if m.treeFocused {
-			navHint = "browsing plan • j/k: nav • l/h: fold • /: search • n/N: next/prev • f: filter • tab: back to output"
+			navHint = "browsing plan • tab: back to output • j/k: nav • l/h: fold • /: search • n/N: next/prev • f: filter"
 		}
 		switch {
 		case m.planning:

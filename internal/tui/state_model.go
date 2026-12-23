@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/CaptShanks/terraprism/internal/foldtree"
 	"github.com/CaptShanks/terraprism/internal/runner"
@@ -146,8 +148,22 @@ func (m StateModel) opCmd(op runner.StateOp, targets []string) tea.Cmd {
 	}
 }
 
-// Update handles messages.
+// Update handles messages, then re-reserves room for the status banner
+// when a long confirmation makes it wrap onto more (or fewer) lines.
 func (m StateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	nm, cmd := m.update(msg)
+	sm, ok := nm.(StateModel)
+	if !ok || !sm.view.ready {
+		return nm, cmd
+	}
+	if extra := lipgloss.Height(sm.statusLine()) - 1; extra != sm.view.stateStatusExtra {
+		sm.view.stateStatusExtra = extra
+		sm.view.reflow()
+	}
+	return sm, cmd
+}
+
+func (m StateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case stateLoadedMsg:
 		return m.handleLoaded(msg)
@@ -251,7 +267,7 @@ func (m StateModel) handleLoaded(msg stateLoadedMsg) (tea.Model, tea.Cmd) {
 	m.view.setStateResources(resources)
 	// `terraprism state show <address>` names one resource: open it.
 	if firstLoad && len(resources) == 1 {
-		m.view.treeView.State().SetCollapsed(resources[0].Address, false)
+		m.view.treeView.State().SetCollapsed(resourceNodeID(resources[0]), false)
 		m.view.treeView.Refresh()
 	}
 	return m, nil
@@ -471,7 +487,7 @@ func (m *StateModel) markRange() {
 	var order []string
 	for _, r := range m.view.treeView.State().Rows() {
 		if info, ok := r.Payload.(rowInfo); ok && info.kind == rowResource {
-			order = append(order, r.ID)
+			order = append(order, info.resource.Address)
 		}
 	}
 	anchorIdx, curIdx := -1, -1
@@ -600,18 +616,33 @@ func resolveResourceAddress(id string, addrSet map[string]bool) string {
 	return best
 }
 
+// currentResource returns the resource object the cursor is on (or
+// inside), telling a deposed object apart from the current object at
+// the same address.
 func (m StateModel) currentResource() (tfplan.Resource, bool) {
-	addr := m.currentAddress()
-	if addr == "" {
+	id, ok := m.view.treeView.State().SelectedID()
+	if !ok {
 		return tfplan.Resource{}, false
 	}
-	r, ok := m.resourcesByAddress()[addr]
-	return r, ok
+	var best tfplan.Resource
+	found := false
+	for _, r := range m.view.plan.Resources {
+		rid := resourceNodeID(r)
+		if (id == rid || strings.HasPrefix(id, rid+"#")) && (!found || len(rid) > len(resourceNodeID(best))) {
+			best, found = r, true
+		}
+	}
+	return best, found
 }
 
+// resourcesByAddress maps each address to its current object. A deposed
+// object only stands in for an address that has no current object.
 func (m StateModel) resourcesByAddress() map[string]tfplan.Resource {
 	out := make(map[string]tfplan.Resource, len(m.view.plan.Resources))
 	for _, r := range m.view.plan.Resources {
+		if prev, ok := out[r.Address]; ok && prev.DeposedKey == "" {
+			continue
+		}
 		out[r.Address] = r
 	}
 	return out
@@ -622,8 +653,12 @@ func (m StateModel) resourcesByAddress() map[string]tfplan.Resource {
 func (m StateModel) targets() []string {
 	if len(m.shared.marks) > 0 {
 		var out []string
+		seen := make(map[string]bool, len(m.shared.marks))
 		for _, r := range m.view.plan.Resources {
-			if m.shared.marks[r.Address] {
+			// A deposed object shares its current object's address, so
+			// skip the repeat rather than target the address twice.
+			if m.shared.marks[r.Address] && !seen[r.Address] {
+				seen[r.Address] = true
 				out = append(out, r.Address)
 			}
 		}
@@ -655,23 +690,31 @@ func (m StateModel) View() string {
 // statusLine renders the one-line status shown under the summary.
 func (m StateModel) statusLine() string {
 	width := m.view.bannerWidth()
-	banner := func(bg lipgloss.TerminalColor, msg string) string {
+	style := func(bg lipgloss.TerminalColor) lipgloss.Style {
 		return lipgloss.NewStyle().
 			Background(bg).
 			Foreground(textColor).
 			Bold(true).
 			Padding(0, 2).
-			Width(width).
-			Render(truncateRunes(msg, width-4))
+			Width(width)
+	}
+	banner := func(bg lipgloss.TerminalColor, msg string) string {
+		return style(bg).Render(ansi.Truncate(msg, width-4, "…"))
+	}
+	// A confirmation wraps instead of being cut short: what will be
+	// changed and the y/any-key choice must both stay readable. Update
+	// reserves the extra lines.
+	confirm := func(msg string) string {
+		return style(destroyColor).Render(msg)
 	}
 
 	switch {
 	case m.moving:
 		return banner(updateColor, m.movePrompt()+" "+m.moveInput.View())
 	case m.confirmOp == runner.StateOpMove:
-		return banner(destroyColor, moveConfirmText(m.confirmMoves))
+		return confirm(moveConfirmText(m.confirmMoves))
 	case m.confirmOp != "":
-		return banner(destroyColor, confirmText(m.confirmOp, m.confirmTargets))
+		return confirm(confirmText(m.confirmOp, m.confirmTargets))
 	case m.running:
 		return banner(updateColor, m.spinner.View()+"Running "+m.runningCmd+" (quit disabled until it finishes)")
 	case m.loading:
@@ -787,8 +830,12 @@ func copyToClipboard(text string) {
 	if os.Getenv("TMUX") != "" {
 		seq = seq.Tmux()
 	}
-	fmt.Fprint(os.Stderr, seq)
+	fmt.Fprint(clipboardOut, seq)
 }
+
+// clipboardOut is where copyToClipboard writes its OSC 52 sequence;
+// tests swap it to read back what was copied.
+var clipboardOut io.Writer = os.Stderr
 
 // resourceValues rebuilds r's attribute values as plain JSON-encodable
 // data, for copying. Sensitive values are replaced with a placeholder
@@ -934,7 +981,10 @@ func (m Model) renderStateResourceLine(r tfplan.Resource, g *stateGroup, depth i
 	}
 	// When the search matched a value rather than the address, show
 	// which one, so the row explains why it's in the results.
-	hit, hitTerms := searchHitOutsideAddress(r, terms)
+	// Size the snippet to what's left of the row, so the match itself
+	// isn't cut off at the screen edge after a long module address.
+	room := width - utf8.RuneCountInString(indent+"▶ ● • "+r.Address) - 2
+	hit, hitTerms := searchHitOutsideAddress(r, terms, room)
 	if hit != "" {
 		tail = "  " + hit
 	}
@@ -984,7 +1034,7 @@ func escapeControlChars(s string) string {
 // searchable attribute value holding a query term the address doesn't,
 // plus the terms found in it -- or "" when the address explains the
 // match on its own.
-func searchHitOutsideAddress(r tfplan.Resource, terms []string) (string, []string) {
+func searchHitOutsideAddress(r tfplan.Resource, terms []string, room int) (string, []string) {
 	if len(terms) == 0 {
 		return "", nil
 	}
@@ -1016,20 +1066,29 @@ func searchHitOutsideAddress(r tfplan.Resource, terms []string) (string, []strin
 		if len(found) == 0 {
 			continue
 		}
-		return a.Name + ": " + snippetAround(v, strings.Index(lv, found[0]), 56), found
+		// room minus "<name>: " and the two possible ellipses, but never
+		// narrower than the match itself.
+		width := min(max(room-utf8.RuneCountInString(a.Name)-4, utf8.RuneCountInString(found[0])), maxSnippetWidth)
+		return a.Name + ": " + snippetAround(v, strings.Index(lv, found[0]), utf8.RuneCountInString(found[0]), width), found
 	}
 	return "", nil
 }
 
 // snippetAround returns at most width runes of s around byte offset at,
 // with "…" marking cut ends.
-func snippetAround(s string, at, width int) string {
+// maxSnippetWidth caps a search-hit snippet: enough context to read
+// without crowding the screen.
+const maxSnippetWidth = 56
+
+func snippetAround(s string, at, matchLen, width int) string {
 	r := []rune(s)
 	if len(r) <= width {
 		return s
 	}
 	pos := utf8.RuneCountInString(s[:at])
-	start := pos - width/3
+	// Lead with up to a third of the width of context, but never so
+	// much that the match itself runs off the end.
+	start := pos - max(min(width/3, width-matchLen), 0)
 	if start < 0 {
 		start = 0
 	}
@@ -1098,16 +1157,36 @@ func (m Model) viewStateHeader() string {
 	num := func(n int, c lipgloss.TerminalColor) string {
 		return lipgloss.NewStyle().Foreground(c).Render(fmt.Sprintf("%d", n))
 	}
+	word := func(n int, one, many string) string {
+		if n == 1 {
+			return " " + one
+		}
+		return " " + many
+	}
 	st := tfplan.State{Resources: m.plan.Resources}
-	parts := []string{num(len(st.Resources), textColor) + " resources"}
+	// Managed resources only: data sources and deposed objects are
+	// counted on their own rather than inflating this number.
+	managed, deposed := 0, 0
+	for _, r := range st.Resources {
+		switch {
+		case r.DeposedKey != "":
+			deposed++
+		case !r.IsDataSource:
+			managed++
+		}
+	}
+	parts := []string{num(managed, textColor) + word(managed, "resource", "resources")}
 	if n := st.DataSourceCount(); n > 0 {
-		parts = append(parts, num(n, readColor)+" data sources")
+		parts = append(parts, num(n, readColor)+word(n, "data source", "data sources"))
 	}
 	if n := st.ModuleCount(); n > 0 {
-		parts = append(parts, num(n, textColor)+" modules")
+		parts = append(parts, num(n, textColor)+word(n, "module", "modules"))
 	}
 	if n := st.TaintedCount(); n > 0 {
 		parts = append(parts, num(n, replaceColor)+" tainted")
+	}
+	if deposed > 0 {
+		parts = append(parts, num(deposed, destroyColor)+" deposed")
 	}
 	if m.stateShared != nil {
 		if n := len(m.stateShared.marks); n > 0 {

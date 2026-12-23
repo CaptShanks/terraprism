@@ -259,3 +259,33 @@ func TestNewModelPlanningAutoQuitsWhenPlanHasNoChanges(t *testing.T) {
 		t.Fatalf("expected planDoneMsg on a no-changes plan to return tea.Quit")
 	}
 }
+
+func TestPlanningTreeSaysPlanningThenFailedInsteadOfBlamingFilters(t *testing.T) {
+	fake := writeFakePlanScript(t)
+	t.Setenv("FAKE_PLAN_LINES", "refreshing...|Error: dial tcp: i/o timeout")
+	t.Setenv("FAKE_PLAN_EXIT", "1")
+
+	m := NewModelPlanning(runner.Options{Cmd: runner.TFCommand(fake)}, "", true)
+	model, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	mm := model.(Model)
+
+	view := stripANSI(mm.View())
+	if strings.Contains(view, "current filters") || !strings.Contains(view, "Planning...") {
+		t.Errorf("while planning, the empty tree should say the plan is running:\n%s", view)
+	}
+	if footer := mm.viewHelpFooter(); strings.Contains(footer, "tab:") {
+		t.Errorf("no plan to browse yet, so no tab hint: %q", footer)
+	}
+	if after, _, _ := handleKeyFocus(mm); after.treeFocused {
+		t.Error("tab should do nothing while there's no plan to browse")
+	}
+
+	final := driveToMsgType(t, mm, mm.Init(), planDoneMsg{})
+	view = stripANSI(final.View())
+	if strings.Contains(view, "current filters") || !strings.Contains(view, "The plan failed") {
+		t.Errorf("after a failed plan, the empty tree should say so:\n%s", view)
+	}
+	if footer := final.viewHelpFooter(); strings.Contains(footer, "tab:") {
+		t.Errorf("failed plan has nothing to browse, so no tab hint: %q", footer)
+	}
+}
