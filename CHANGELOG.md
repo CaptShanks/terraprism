@@ -80,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `terraprism --version` and the self-update check now report the
+  release's real version. `version` was a constant, which Go's
+  `-ldflags -X` silently ignores, so release builds and `make build`
+  always reported the hardcoded `0.14.0`. A leading `v` from the tag is
+  stripped. (#20)
 - Plan and state views: an applied search, an active filter, a sort
   status line or a plan/apply banner each added lines the layout didn't
   budget for, so the screen grew past the terminal and pushed the title
