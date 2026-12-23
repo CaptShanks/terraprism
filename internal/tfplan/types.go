@@ -83,6 +83,15 @@ type Resource struct {
 	ActionReasons  []string       // e.g. "tainted"; display/debug only, never used for logic
 	IsDataSource   bool
 
+	// Tainted is only populated for a Resource decoded from state (see
+	// DecodeStateBytes); a plan conveys it through ActionReasons instead.
+	Tainted bool
+	// DeposedKey is non-empty for a deposed object left behind by a
+	// create_before_destroy replacement, in state or in a plan's change
+	// to destroy it. Such an object shares its Address with the current
+	// object, so Address alone does not identify a Resource.
+	DeposedKey string
+
 	Attributes []Attribute
 }
 

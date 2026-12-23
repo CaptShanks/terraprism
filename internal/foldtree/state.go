@@ -7,7 +7,7 @@ package foldtree
 // returning.
 type State struct {
 	roots     []Node
-	parent    map[string]string
+	parent    map[string]string // built on first use after SetTree; see parentOf
 	collapsed map[string]bool
 
 	rows       []Row
@@ -50,7 +50,10 @@ func (s *State) SetHeight(h int) {
 // that, it clamps to a valid row index.
 func (s *State) SetTree(roots []Node) {
 	s.roots = roots
-	s.parent = buildParentMap(roots)
+	// Built lazily: it covers every node (attributes included) but is
+	// only needed when the selected row disappears, and building it on
+	// every SetTree dominated each search keystroke on large trees.
+	s.parent = nil
 	s.refreshPreservingSelection()
 }
 
@@ -85,6 +88,24 @@ func (s *State) SetCollapsed(id string, collapsed bool) {
 		s.collapsed[id] = true
 	} else {
 		delete(s.collapsed, id)
+	}
+	s.refreshPreservingSelection()
+}
+
+// SetCollapsedMany sets the collapsed state of every given ID, then
+// rebuilds the visible rows once. Calling SetCollapsed in a loop instead
+// re-flattens the whole tree per call, which is quadratic for a host
+// applying default fold state to thousands of nodes at once.
+func (s *State) SetCollapsedMany(ids []string, collapsed bool) {
+	if len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		if collapsed {
+			s.collapsed[id] = true
+		} else {
+			delete(s.collapsed, id)
+		}
 	}
 	s.refreshPreservingSelection()
 }
@@ -224,7 +245,7 @@ func (s *State) restoreSelection(prevID string) {
 	}
 	for id, hasParent := prevID, true; hasParent; {
 		var next string
-		next, hasParent = s.parent[id]
+		next, hasParent = s.parentOf(id)
 		if !hasParent {
 			break
 		}
@@ -235,6 +256,16 @@ func (s *State) restoreSelection(prevID string) {
 		id = next
 	}
 	s.clampCursor()
+}
+
+// parentOf returns id's parent in the current tree, building the
+// parent map on first use since the last SetTree.
+func (s *State) parentOf(id string) (string, bool) {
+	if s.parent == nil {
+		s.parent = buildParentMap(s.roots)
+	}
+	p, ok := s.parent[id]
+	return p, ok
 }
 
 func (s *State) clampCursor() {

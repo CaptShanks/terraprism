@@ -20,3 +20,10 @@ func FuzzyMatch(text, query string) bool {
 	}
 	return qi == len(query)
 }
+
+// SubstringMatch reports whether query appears in text as one contiguous
+// run, case-insensitively. Stricter than FuzzyMatch: for long search
+// text (ARNs, ids) a subsequence match accepts nearly everything.
+func SubstringMatch(text, query string) bool {
+	return strings.Contains(strings.ToLower(text), strings.ToLower(query))
+}

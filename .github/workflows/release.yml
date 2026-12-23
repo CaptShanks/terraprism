@@ -76,36 +76,41 @@ jobs:
           set -euo pipefail
 
           CURRENT_TAG="${GITHUB_REF_NAME}"
-          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${CURRENT_TAG}$" | head -1 || true)
+          VERSION="${CURRENT_TAG#v}"
 
-          if [ -z "$PREV_TAG" ]; then
-            RANGE="$(git rev-list --max-parents=0 HEAD)..HEAD"
-            RANGE_DESC="Initial release"
-          else
-            RANGE="${PREV_TAG}..${CURRENT_TAG}"
-            RANGE_DESC="Changes since ${PREV_TAG}"
+          # Prefer the curated CHANGELOG.md section for this version
+          # ("## [X.Y.Z] - date" up to the next "## [" heading), with its
+          # "### Added/Changed/Fixed" headings promoted one level.
+          NOTES=$(awk -v hdr="## [${VERSION}]" '
+            index($0, hdr) == 1 { found = 1; next }
+            found && /^## \[/  { exit }
+            found               { print }
+          ' CHANGELOG.md | sed 's/^### /## /' | sed -e '/./,$!d' || true)
+
+          if [ -z "$(echo "$NOTES" | tr -d '[:space:]')" ]; then
+            echo "::warning::No CHANGELOG.md section for ${VERSION}; falling back to the commit list"
+            PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${CURRENT_TAG}$" | head -1 || true)
+            if [ -z "$PREV_TAG" ]; then
+              RANGE="$(git rev-list --max-parents=0 HEAD)..HEAD"
+              RANGE_DESC="Initial release"
+            else
+              RANGE="${PREV_TAG}..${CURRENT_TAG}"
+              RANGE_DESC="Changes since ${PREV_TAG}"
+            fi
+            COMMITS=$(git log "$RANGE" --format='- %s (%h)' --no-merges || true)
+            NOTES=$(printf '## %s\n\n%s\n' "$RANGE_DESC" "${COMMITS:-No changes in this release.}")
           fi
 
-          COMMITS=$(git log "$RANGE" --format='- %s (%h)' --no-merges || true)
-
           {
-            echo "## terraprism ${CURRENT_TAG}"
+            echo "$NOTES"
             echo
-            echo "### ${RANGE_DESC}"
-            echo
-            if [ -n "$COMMITS" ]; then
-              echo "$COMMITS"
-            else
-              echo "No changes in this release."
-            fi
-            echo
-            echo "### Install"
+            echo "## Install"
             echo
             echo '```bash'
             echo "go install github.com/CaptShanks/terraprism/cmd/terraprism@${CURRENT_TAG}"
             echo '```'
             echo
-            echo "Or download the appropriate binary below and place it in your PATH."
+            echo "Or download the binary for your platform below and place it in your PATH. Verify it against \`checksums.txt\`."
           } > release-body.md
 
           echo "path=release-body.md" >> $GITHUB_OUTPUT

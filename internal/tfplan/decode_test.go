@@ -460,3 +460,19 @@ func TestFormatVersionCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeKeepsDeposedKeyOnDeposedObjectDestroy(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{"format_version":"1.2","terraform_version":"1.9.5","resource_changes":[
+{"address":"aws_instance.web","mode":"managed","type":"aws_instance","name":"web","provider_name":"p",
+ "change":{"actions":["delete","create"],"before":{"ami":"a"},"after":{"ami":"b"},"after_unknown":{},"before_sensitive":{},"after_sensitive":{}}},
+{"address":"aws_instance.web","mode":"managed","type":"aws_instance","name":"web","provider_name":"p","deposed":"00000001",
+ "change":{"actions":["delete"],"before":{"ami":"z"},"after":null,"after_unknown":{},"before_sensitive":{},"after_sensitive":false}}]}`)
+	p, err := DecodeBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Resources) != 2 || p.Resources[0].DeposedKey != "" || p.Resources[1].DeposedKey != "00000001" {
+		t.Fatalf("deposed keys = %+v, want only the second change deposed (00000001)", p.Resources)
+	}
+}
